@@ -1,0 +1,211 @@
+@page "/"
+@attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inject JobStore JobStore
+@inject SyncOverviewService OverviewSvc
+@inject ManualRunner Manual
+@inject ISnackbar Snackbar
+@inject NavigationManager Nav
+
+<PageTitle>作业总览 - XsBigData 同步服务</PageTitle>
+
+<MudText Typo="Typo.h5" Class="mb-4">作业总览</MudText>
+
+@* 技术债清单 3.4(B-15 剩余):运行数据读取失败(连接/权限等)渲染错误横幅,
+     与"作业从未跑过"的空态明确区分——同步真挂了必须可见 *@
+@if (!string.IsNullOrEmpty(loadError))
+{
+    <MudAlert Severity="Severity.Error" Class="mb-4">
+        <MudText Typo="Typo.body2">运行数据读取失败(同步状态可能异常):@loadError</MudText>
+        <MudText Typo="Typo.caption">作业启用开关仍来自本地作业库,可继续编辑;修复连接后点"刷新"重试。</MudText>
+    </MudAlert>
+}
+
+<MudTable T="Row" Items="rows" Hover="true" Loading="@loading" Dense="true">
+    <ToolBarContent>
+        <MudText Typo="Typo.body2">同步哪些表、多久同步一次、上次同步时间</MudText>
+        <MudSpacer />
+        <MudButton Variant="Variant.Outlined" StartIcon="@Icons.Material.Filled.Refresh" OnClick="LoadAsync">刷新</MudButton>
+    </ToolBarContent>
+    <HeaderContent>
+        <MudTh>作业</MudTh>
+        <MudTh>类型</MudTh>
+        <MudTh>周期</MudTh>
+        <MudTh>启用</MudTh>
+        <MudTh>上次成功同步</MudTh>
+        <MudTh>上次执行</MudTh>
+        <MudTh>状态</MudTh>
+        <MudTh>操作</MudTh>
+    </HeaderContent>
+    <RowTemplate>
+        <MudTd DataLabel="作业">@context.Job.Key</MudTd>
+        <MudTd DataLabel="类型">@(context.Job.Kind == "sensor-pipeline" ? "传感器管道" : "通用镜像")</MudTd>
+        <MudTd DataLabel="周期">@FormatInterval(context.Job.IntervalSeconds)</MudTd>
+        <MudTd DataLabel="启用">
+            @if (isOperator)
+            {
+                <MudSwitch T="bool" Value="context.Job.Enabled" ValueChanged="@(v => ToggleAsync(context.Job, v))" Size="Size.Small" />
+            }
+            else
+            {
+                <MudIcon Icon="@(context.Job.Enabled ? Icons.Material.Filled.Check : Icons.Material.Filled.Close)" />
+            }
+        </MudTd>
+        <MudTd DataLabel="上次成功同步">@(FormatTime(context.State?.LastSuccessAt))</MudTd>
+        <MudTd DataLabel="上次执行">@(FormatTime(context.State?.LastRunAt))</MudTd>
+        <MudTd DataLabel="状态">
+            <MudChip T="string" Size="Size.Small" Color="@ChipColor(SyncOverviewService.StatusLabel(context.Job, context.State))">
+                @SyncOverviewService.StatusLabel(context.Job, context.State)
+            </MudChip>
+        </MudTd>
+        <MudTd DataLabel="操作">
+            @if (isOperator)
+            {
+                <MudTooltip Text="立即同步">
+                    <MudIconButton Size="Size.Small" Icon="@Icons.Material.Filled.PlayArrow"
+                                   OnClick="@(() => TriggerAsync(context.Job.Key))" />
+                </MudTooltip>
+            }
+            <MudTooltip Text="编辑">
+                <MudIconButton Size="Size.Small" Icon="@Icons.Material.Filled.Edit"
+                               OnClick="@(() => Nav.NavigateTo($"/jobs/{Uri.EscapeDataString(context.Job.Key)}"))" />
+            </MudTooltip>
+            <MudTooltip Text="运行历史">
+                <MudIconButton Size="Size.Small" Icon="@Icons.Material.Filled.History"
+                               OnClick="@(() => Nav.NavigateTo($"/jobs/{Uri.EscapeDataString(context.Job.Key)}/history"))" />
+            </MudTooltip>
+            @if (!string.IsNullOrEmpty(context.State?.LastError))
+            {
+                @* S-8:last_error 可能含上游地址/表结构/约束名,viewer 只看首行摘要,完整原文仅 operator 可见 *@
+                <MudTooltip Text="@(isOperator ? context.State!.LastError : ErrorSummary(context.State!.LastError))">
+                    <MudIconButton Size="Size.Small" Color="Color.Error" Icon="@Icons.Material.Filled.ErrorOutline" />
+                </MudTooltip>
+            }
+        </MudTd>
+    </RowTemplate>
+</MudTable>
+
+@code {
+    [CascadingParameter]
+    private Task<AuthenticationState>? AuthState { get; set; }
+
+    private sealed record Row(SyncJobEntity Job, SyncOverviewService.StateRow? State);
+
+    private List<Row> rows = [];
+    private bool loading = true;
+    private bool isOperator;
+    private string? loadError;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (AuthState is not null)
+        {
+            var auth = await AuthState;
+            isOperator = auth.User.HasClaim(AppClaimTypes.Role, "operator");
+        }
+
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        loading = true;
+        try
+        {
+            // 审查 N-17(2026-09-09):SQLite 作业表与 PG 状态表是两条独立连接的两个数据源,
+            // 串行 await 改并行 WhenAll,首屏加载时间取二者较大者而非相加
+            var jobsTask = JobStore.ListAsync();
+            var statesTask = OverviewSvc.LoadStatesAsync();
+            await Task.WhenAll(jobsTask, statesTask);
+            rows = [.. jobsTask.Result.Select(j => new Row(j, statesTask.Result.GetValueOrDefault(j.Key)))];
+            loadError = null;
+        }
+        catch (Exception ex)
+        {
+            // 数据源异常不崩电路:置错误横幅(区别于"未跑过"空态);经 ExceptionRedactor 脱敏再展示
+            loadError = ExceptionRedactor.Redact(ex.Message);
+            rows = [];
+        }
+        finally
+        {
+            loading = false;
+        }
+    }
+
+    private async Task ToggleAsync(SyncJobEntity job, bool enabled)
+    {
+        // 行内启停:仅改启用位,其余字段原样保留
+        // 授权校验由 JobStore 兜底,此处把当前用户传入(电路中不能依赖 IHttpContextAccessor)
+        var user = AuthState is null ? null : (await AuthState).User;
+        try
+        {
+            var updated = new SyncJobEntity
+            {
+                Key = job.Key,
+                SourceTable = job.SourceTable,
+                Kind = job.Kind,
+                Enabled = enabled,
+                IntervalSeconds = job.IntervalSeconds,
+                Mode = job.Mode,
+                Note = job.Note,
+            };
+            await JobStore.SaveAsync(updated, job.UpdatedBy ?? "网页启停", user);
+        }
+        catch (Exception ex)
+        {
+            // 启停失败不崩电路,行内提示(与 LoadAsync 风格一致);
+            // 安全审查 M4(2026-09-12):经 ExceptionRedactor 脱敏,与同文件 LoadAsync 口径一致
+            Snackbar.Add($"启停作业失败:{ExceptionRedactor.Redact(ex.Message)}", Severity.Error);
+        }
+
+        await LoadAsync();
+    }
+
+    private async Task TriggerAsync(string key)
+    {
+        try
+        {
+            var (ok, message) = await Manual.RunAsync(key);
+            if (ok)
+            {
+                Snackbar.Add(message, Severity.Success);
+            }
+            else
+            {
+                Snackbar.Add(message, Severity.Error);
+            }
+        }
+        catch (Exception ex)
+        {
+            // 手动触发失败不崩电路,行内提示;安全审查 M4:脱敏后展示(同 LoadAsync)
+            Snackbar.Add($"手动触发失败:{ExceptionRedactor.Redact(ex.Message)}", Severity.Error);
+        }
+
+        await LoadAsync();
+    }
+
+    private static string FormatInterval(int seconds) => seconds switch
+    {
+        >= 86400 => $"{seconds / 86400}d",
+        >= 3600 => $"{seconds / 3600}h",
+        >= 60 => $"{seconds / 60}m",
+        _ => $"{seconds}s",
+    };
+
+    private static string FormatTime(DateTime? time) => time?.ToString("yyyy-MM-dd HH:mm:ss") ?? "—";
+
+    /// <summary>S-8:非 operator 角色的错误摘要——只取首行并截断,隐藏堆栈与内层异常细节。</summary>
+    private static string ErrorSummary(string error)
+    {
+        var firstLine = error.Split('\n', 2)[0].TrimEnd('\r');
+        const int MaxSummaryLength = 120;
+        return firstLine.Length <= MaxSummaryLength ? firstLine : firstLine[..MaxSummaryLength] + "…";
+    }
+
+    private static Color ChipColor(string label) => label switch
+    {
+        "正常" => Color.Success,
+        "失败" => Color.Error,
+        "停用" => Color.Default,
+        _ => Color.Warning,
+    };
+}

@@ -1,0 +1,31 @@
+# Gitee Go 流水线：migrator 构建 + 单元测试（不连 MySQL/PG）
+# 首次使用请在 Gitee 仓库「流水线」页导入本文件，界面校验通过后启用。
+version: '1.0'
+name: migrator-ci
+displayName: 'xsbigdata-migrator CI'
+description: 'dotnet build + dotnet test（纯逻辑测试）'
+
+triggers:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+    branches:
+      - master
+      - main
+
+stages:
+  - name: build-test
+    displayName: '构建与测试'
+    steps:
+      - step: checkout
+        name: 检出代码
+      - step: shell
+        name: dotnet build
+        commands:
+          - dotnet build -c Release
+      - step: shell
+        name: dotnet test
+        commands:
+          - dotnet test XsBigData.Migrator.Tests -c Release --no-build --logger "console;verbosity=normal"

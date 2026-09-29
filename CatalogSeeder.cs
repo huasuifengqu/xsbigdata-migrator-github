@@ -1,0 +1,201 @@
+using Microsoft.Extensions.Logging;
+using MySqlConnector;
+using Npgsql;
+
+namespace XsBigData.Migrator;
+
+/// <summary>
+/// 台账种子一次性导入:老库档案/设备表(legacy_mirror 中转) → 新系统台账九表。
+/// 依据《设备台账字段反推.md》翻译规则;按影子列 legacy_id 幂等 upsert,可无限次重跑。
+/// 范围:白名单 7 家单位(2026-09-01 本地核定:台创园 + 水稻园/中水东泽/仙鹤花卉/古来承山堂/东郁园林/智慧恬园,
+/// 老库 yo_companyinfo_tbl 存在大量测试单位,权威全名待上线对账 getCompanyListPage 后改名);
+/// UsingState '1'启用→State=true / '2'禁用→false / '9'假删→不导;类别重名行加老 ID 后缀消歧;
+/// 传感器编号重复组取最小 ID 行(新表 Code 全域唯一);DVR 明文密码不迁,管理页重录。
+/// 导入顺序 = 外键依赖序:基地→地块→类别(修父引用)→型号→通讯→DVR→传感器→控制器→摄像机。
+/// </summary>
+public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
+{
+    /// <summary>白名单 7 家老单位 ID(数据验证:名下地块 48 个恰合"原老系统 48 个基础地块",设备全部挂接于此)。</summary>
+    public static readonly long[] BaseWhitelist = [11, 18, 24, 25, 26, 27, 28];
+
+    public async Task SeedAsync(NpgsqlConnection pg, CancellationToken ct)
+    {
+        logger.LogInformation("== 台账种子:镜像中转 → 台账九表(幂等 upsert by legacy_id) ==");
+        foreach (var (name, sql) in BuildTransforms())
+        {
+            await using var cmd = pg.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.CommandTimeout = 300;
+            if (sql.Contains("@whitelisted", StringComparison.Ordinal))
+            {
+                cmd.Parameters.AddWithValue("whitelisted", BaseWhitelist);
+            }
+
+            var rows = await cmd.ExecuteNonQueryAsync(ct);
+            logger.LogInformation("{Step}: {Rows} 行", name, rows);
+        }
+
+        logger.LogInformation("种子完成(行数=处理行数,含幂等刷新,重跑安全)。DVR 密码未迁移,管理页重录。");
+    }
+
+    private static (string Name, string Sql)[] BuildTransforms() =>
+    [
+        // 基地:白名单 7 家,启用/禁用都导(禁用单位在管理页可见可再启),假删/测试单位不导
+        ("基地", """
+            INSERT INTO bases (name, address, contact, phone, brief_intro, state, sort_order, memo, create_time, legacy_id)
+            SELECT c.name, c.address, c.contact, c.phone, c.briefintro, c.state = '1', COALESCE(CASE WHEN (c.orderbit)::text ~ '^-?[0-9]+$' THEN (c.orderbit)::text::int END, 0), c.memo,
+                   COALESCE(c.createtime, now()), c.id
+            FROM legacy_mirror.yo_companyinfo_tbl c
+            WHERE c.id = ANY(@whitelisted) AND c.state <> '9'
+            ON CONFLICT (legacy_id) DO UPDATE SET name = EXCLUDED.name, address = EXCLUDED.address, contact = EXCLUDED.contact,
+                phone = EXCLUDED.phone, brief_intro = EXCLUDED.brief_intro, state = EXCLUDED.state,
+                sort_order = EXCLUDED.sort_order, memo = EXCLUDED.memo
+            """),
+
+        // 地块:仅白名单单位名下;usage/centerlot/centerlat 平移,经纬度脏值守卫转 double
+        ("地块", """
+            INSERT INTO plots (base_id, name, usage, acreage, center_lng, center_lat, is_monitor, state, sort_order, memo, create_time, legacy_id)
+            SELECT b.id, p.bpname, p.usage, p.bpacreage,
+                   CASE WHEN p.centerlot ~ '^-?\d+(\.\d+)?$' THEN p.centerlot::double precision END,
+                   CASE WHEN p.centerlat ~ '^-?\d+(\.\d+)?$' THEN p.centerlat::double precision END,
+                   p.ismonitor = '1', p.state = '1', COALESCE(CASE WHEN (p.orderbit)::text ~ '^-?[0-9]+$' THEN (p.orderbit)::text::int END, 0), p.memo, COALESCE(p.createtime, now()), p.id
+            FROM legacy_mirror.yo_parcel_baseinfo_tbl p
+            JOIN bases b ON b.legacy_id = p.company_id
+            WHERE p.state <> '9'
+            ON CONFLICT (legacy_id) DO UPDATE SET base_id = EXCLUDED.base_id, name = EXCLUDED.name, usage = EXCLUDED.usage,
+                acreage = EXCLUDED.acreage, center_lng = EXCLUDED.center_lng, center_lat = EXCLUDED.center_lat,
+                is_monitor = EXCLUDED.is_monitor, state = EXCLUDED.state, sort_order = EXCLUDED.sort_order, memo = EXCLUDED.memo
+            """),
+
+        // 设备类别:全量迁移(BI 分组统计依赖);重名行 rn>1 加老 ID 后缀消歧(device_classes.name 唯一);
+        // 父引用先置空,下一步统一修复(两段式,同普查域"地理域父引用"模式)
+        ("设备类别", """
+            WITH disambiguated AS (
+                SELECT c.id, c.classname, c.dataunit, c.orderbit,
+                       CASE WHEN row_number() OVER (PARTITION BY classname ORDER BY id) > 1
+                            THEN classname || '(' || id || ')' ELSE classname END AS final_name
+                FROM legacy_mirror.yw_d_deviceclass_tbl c)
+            INSERT INTO device_classes (name, data_unit, state, sort_order, create_time, legacy_id)
+            SELECT d.final_name, NULLIF(d.dataunit, '') , true, COALESCE(CASE WHEN (d.orderbit)::text ~ '^-?[0-9]+$' THEN (d.orderbit)::text::int END, 0), now(), d.id
+            FROM disambiguated d
+            ON CONFLICT (legacy_id) DO UPDATE SET name = EXCLUDED.name, data_unit = EXCLUDED.data_unit,
+                sort_order = EXCLUDED.sort_order
+            """),
+
+        ("设备类别父引用", """
+            UPDATE device_classes c SET parent_id = p.id
+            FROM legacy_mirror.yw_d_deviceclass_tbl m
+            JOIN device_classes p ON p.legacy_id = m.class_parent_id
+            WHERE c.legacy_id = m.id AND p.id <> c.id
+            """),
+
+        // 设备型号:全量迁移(含假删——老系统存在"型号假删但设备仍在用"的挂接,过滤会连坐丢设备,管理页可再清理)
+        ("设备型号", """
+            INSERT INTO device_models (name, category, class_id, signal_type, formula, range_max, range_min, param_value,
+                data_unit, supplier, state, sort_order, memo, create_time, legacy_id)
+            SELECT m.name, CASE WHEN (m.category)::text ~ '^-?[0-9]+$' THEN (m.category)::text::int END, dc.id, m.signaltype, m.formula, m.rangemax, m.rangemin, m.paramvalue,
+                   m.dataunit, m.supplier, m.state = '1', COALESCE(CASE WHEN (m.orderbit)::text ~ '^-?[0-9]+$' THEN (m.orderbit)::text::int END, 0), m.memo, COALESCE(m.createtime, now()), m.id
+            FROM legacy_mirror.yw_d_devicemodel_tbl m
+            LEFT JOIN device_classes dc ON dc.legacy_id = m.deviceclass_id
+            ON CONFLICT (legacy_id) DO UPDATE SET name = EXCLUDED.name, category = EXCLUDED.category,
+                class_id = EXCLUDED.class_id, signal_type = EXCLUDED.signal_type, formula = EXCLUDED.formula,
+                range_max = EXCLUDED.range_max, range_min = EXCLUDED.range_min, param_value = EXCLUDED.param_value,
+                data_unit = EXCLUDED.data_unit, supplier = EXCLUDED.supplier, state = EXCLUDED.state,
+                sort_order = EXCLUDED.sort_order, memo = EXCLUDED.memo
+            """),
+
+        // 通讯设备:挂基地(不可空,解析失败行不导);comm_state 运行态平移
+        ("通讯设备", """
+            INSERT INTO comm_devices (code, name, model_id, serial_number, code_address, interval, base_id, comm_state,
+                state, sort_order, memo, create_time, legacy_id)
+            SELECT g.code, g.name, dm.id, g.serialnumber, g.codeaddress, CASE WHEN (g.interval)::text ~ '^-?[0-9]+$' THEN (g.interval)::text::int END, b.id, CASE WHEN (g.commstate)::text ~ '^-?[0-9]+$' THEN (g.commstate)::text::int END,
+                   g.usingstate = '1', COALESCE(CASE WHEN (g.orderbit)::text ~ '^-?[0-9]+$' THEN (g.orderbit)::text::int END, 0), g.memo, COALESCE(g.createtime, now()), g.id
+            FROM legacy_mirror.yw_d_commnication_tbl g
+            JOIN device_models dm ON dm.legacy_id = g.model_id
+            JOIN bases b ON b.legacy_id = g.company_id
+            WHERE g.usingstate <> '9' AND g.code IS NOT NULL AND g.code <> ''
+            ON CONFLICT (legacy_id) DO UPDATE SET code = EXCLUDED.code, name = EXCLUDED.name, model_id = EXCLUDED.model_id,
+                serial_number = EXCLUDED.serial_number, code_address = EXCLUDED.code_address, interval = EXCLUDED.interval,
+                base_id = EXCLUDED.base_id, comm_state = EXCLUDED.comm_state, state = EXCLUDED.state,
+                sort_order = EXCLUDED.sort_order, memo = EXCLUDED.memo
+            """),
+
+        // 硬盘录像机:挂基地;明文密码不迁(password_enc 留空,管理页重录)
+        ("硬盘录像机", """
+            INSERT INTO dvrs (name, model_id, domain_ip, signal_type, username, channel_count, http_port, https_port,
+                rtsp_port, server_port, plat_type, init_channel_no, base_id, state, sort_order, memo, create_time, legacy_id)
+            SELECT v.name, dm.id, v.domainip, v.signaltype, v.username, CASE WHEN (v.passnumber)::text ~ '^-?[0-9]+$' THEN (v.passnumber)::text::int END, CASE WHEN (v.httpport)::text ~ '^-?[0-9]+$' THEN (v.httpport)::text::int END, CASE WHEN (v.httpsport)::text ~ '^-?[0-9]+$' THEN (v.httpsport)::text::int END,
+                   CASE WHEN (v.rtspport)::text ~ '^-?[0-9]+$' THEN (v.rtspport)::text::int END, CASE WHEN (v.serverport)::text ~ '^-?[0-9]+$' THEN (v.serverport)::text::int END, v.plattype, CASE WHEN (v.initpassnumber)::text ~ '^-?[0-9]+$' THEN (v.initpassnumber)::text::int END, b.id, v.state = '1',
+                   COALESCE(CASE WHEN (v.orderbit)::text ~ '^-?[0-9]+$' THEN (v.orderbit)::text::int END, 0), v.memo, COALESCE(v.createtime, now()), v.id
+            FROM legacy_mirror.yw_d_videorecord_tbl v
+            JOIN device_models dm ON dm.legacy_id = v.model_id
+            JOIN bases b ON b.legacy_id = v.company_id
+            WHERE v.state <> '9'
+            ON CONFLICT (legacy_id) DO UPDATE SET name = EXCLUDED.name, model_id = EXCLUDED.model_id,
+                domain_ip = EXCLUDED.domain_ip, signal_type = EXCLUDED.signal_type, username = EXCLUDED.username,
+                channel_count = EXCLUDED.channel_count, http_port = EXCLUDED.http_port, https_port = EXCLUDED.https_port,
+                rtsp_port = EXCLUDED.rtsp_port, server_port = EXCLUDED.server_port, plat_type = EXCLUDED.plat_type,
+                init_channel_no = EXCLUDED.init_channel_no, base_id = EXCLUDED.base_id, state = EXCLUDED.state,
+                sort_order = EXCLUDED.sort_order, memo = EXCLUDED.memo
+            """),
+
+        // 传感器:挂地块(可空)/通讯设备(可空);编号重复组取最小 ID 行;在线状态平移
+        ("传感器", """
+            WITH dedup AS (
+                SELECT s.*, row_number() OVER (PARTITION BY lower(code) ORDER BY id) AS rn
+                FROM legacy_mirror.yw_d_sensor_tbl s)
+            INSERT INTO sensors (code, name, model_id, comm_device_id, port_num, correct_value, plot_id, up_limit, down_limit,
+                online_state, state, sort_order, memo, create_time, legacy_id)
+            SELECT d.code, d.name, dm.id, cd.id, d.portnum::int, d.correctvalue, pl.id, d.uplimit, d.downlimit,
+                   COALESCE(d.isonline, 3)::int, d.usingstate = '1', COALESCE(CASE WHEN (d.orderbit)::text ~ '^-?[0-9]+$' THEN (d.orderbit)::text::int END, 0), d.memo,
+                   COALESCE(d.createtime, now()), d.id
+            FROM dedup d
+            JOIN device_models dm ON dm.legacy_id = d.model_id
+            LEFT JOIN comm_devices cd ON cd.legacy_id = d.commucation_id
+            LEFT JOIN plots pl ON pl.legacy_id = d.block_id
+            WHERE d.rn = 1 AND d.usingstate <> '9' AND d.code IS NOT NULL AND d.code <> ''
+            ON CONFLICT (legacy_id) DO UPDATE SET code = EXCLUDED.code, name = EXCLUDED.name, model_id = EXCLUDED.model_id,
+                comm_device_id = EXCLUDED.comm_device_id, port_num = EXCLUDED.port_num, correct_value = EXCLUDED.correct_value,
+                plot_id = EXCLUDED.plot_id, up_limit = EXCLUDED.up_limit, down_limit = EXCLUDED.down_limit,
+                online_state = EXCLUDED.online_state, state = EXCLUDED.state, sort_order = EXCLUDED.sort_order, memo = EXCLUDED.memo
+            """),
+
+        // 控制器:同传感器模型(编号重复组取最小 ID 行);OnOff '1'=开其余=关(运行态平移)
+        ("控制器", """
+            WITH dedup AS (
+                SELECT c.*, row_number() OVER (PARTITION BY lower(code) ORDER BY id) AS rn
+                FROM legacy_mirror.yw_d_controller_tbl c)
+            INSERT INTO control_devices (code, name, model_id, comm_device_id, port_num, travel_operation, travel_time,
+                trave_code, plot_id, on_off, online_state, state, sort_order, memo, create_time, legacy_id)
+            SELECT d.code, d.name, dm.id, cd.id, d.portnum::int, d.traveloperation, d.traveltime::int, d.travecode, pl.id,
+                   d.onoff = '1', COALESCE(d.isonline, 3)::int, d.usingstate = '1', COALESCE(CASE WHEN (d.orderbit)::text ~ '^-?[0-9]+$' THEN (d.orderbit)::text::int END, 0), d.memo,
+                   COALESCE(d.createtime, now()), d.id
+            FROM dedup d
+            JOIN device_models dm ON dm.legacy_id = d.model_id
+            LEFT JOIN comm_devices cd ON cd.legacy_id = d.commucation_id
+            LEFT JOIN plots pl ON pl.legacy_id = d.block_id
+            WHERE d.rn = 1 AND d.usingstate <> '9' AND d.code IS NOT NULL AND d.code <> ''
+            ON CONFLICT (legacy_id) DO UPDATE SET code = EXCLUDED.code, name = EXCLUDED.name, model_id = EXCLUDED.model_id,
+                comm_device_id = EXCLUDED.comm_device_id, port_num = EXCLUDED.port_num, travel_operation = EXCLUDED.travel_operation,
+                travel_time = EXCLUDED.travel_time, trave_code = EXCLUDED.trave_code, plot_id = EXCLUDED.plot_id,
+                on_off = EXCLUDED.on_off, online_state = EXCLUDED.online_state, state = EXCLUDED.state,
+                sort_order = EXCLUDED.sort_order, memo = EXCLUDED.memo
+            """),
+
+        // 摄像机:挂地块(可空)+DVR(可空);usingstate NULL 行按未启用不导
+        ("摄像机", """
+            INSERT INTO cameras (name, model_id, dvr_id, channel_no, video_url, plot_id, device_number, state,
+                sort_order, memo, create_time, legacy_id)
+            SELECT k.name, dm.id, dv.id, k.passnumber::int, k.videourl, pl.id, k.devicenumber, k.usingstate = '1',
+                   COALESCE(k.orderbit, 0)::int, k.memo, COALESCE(k.createtime, now()), k.id
+            FROM legacy_mirror.yw_d_camera_tbl k
+            JOIN device_models dm ON dm.legacy_id = k.model_id
+            LEFT JOIN dvrs dv ON dv.legacy_id = k.videorecord_id
+            LEFT JOIN plots pl ON pl.legacy_id = k.block_id
+            WHERE k.usingstate IN ('1', '2')
+            ON CONFLICT (legacy_id) DO UPDATE SET name = EXCLUDED.name, model_id = EXCLUDED.model_id, dvr_id = EXCLUDED.dvr_id,
+                channel_no = EXCLUDED.channel_no, video_url = EXCLUDED.video_url, plot_id = EXCLUDED.plot_id,
+                device_number = EXCLUDED.device_number, state = EXCLUDED.state, sort_order = EXCLUDED.sort_order, memo = EXCLUDED.memo
+            """),
+    ];
+}

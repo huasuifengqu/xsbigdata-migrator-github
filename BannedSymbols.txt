@@ -1,0 +1,7 @@
+# 审查 N-9(2026-09-09):时间口径统一北京墙钟——宿主 DateTime.Now/Today 在 TZ=UTC 容器下
+# 整体偏 8 小时,月末会算错分区月份。业务时间一律走 BeijingClock / 注入的 TimeProvider。
+P:System.DateTime.Now:使用 BeijingClock.Now / TimeProvider.GetUtcNow(审查 N-9)
+P:System.DateTime.Today:使用 BeijingClock.Today(审查 N-9)
+# 特性利用审查 #5(2026-09-10):LoginAttemptGuard 已收口到注入 TimeProvider,本地墙钟直读一并禁用
+# (Cookie 过期等 UTC 语义用 DateTimeOffset.UtcNow,不在禁用之列)
+P:System.DateTimeOffset.Now:使用注入的 TimeProvider.GetLocalNow / BeijingClock.Now

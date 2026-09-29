@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="XsBigData.Migrator.csproj" />
+  <Project Path="XsBigData.Migrator.Tests/XsBigData.Migrator.Tests.csproj" />
+</Solution>

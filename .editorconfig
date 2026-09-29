@@ -1,0 +1,6 @@
+root = true
+
+# 审查 N-9(2026-09-09):时间口径统一北京墙钟(见 BannedSymbols.txt)——
+# DateTime.Now/Today 直读宿主时间由 BannedApiAnalyzers 按错误拦截(RS0030)
+[*.cs]
+dotnet_diagnostic.RS0030.severity = error

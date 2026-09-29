@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- 特性利用审查 #15(2026-09-10):显式锁定 C# 14——CurrentUser.extension(...) 等已依赖新语法,
+         不锁版本时 SDK 降级/配置漂移会以难懂的错误暴露 -->
+    <LangVersion>14</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <BlazorDisableThrowNavigationException>true</BlazorDisableThrowNavigationException>
+    <UserSecretsId>0c5f72f1-3922-4ad0-a16a-e0028c0b64f4</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 测试项目可见 internal(TypeMap/守卫/水位纯函数等) -->
+    <InternalsVisibleTo Include="XsBigData.Migrator.Tests" />
+    <!-- 审查 N-9:禁用宿主本地时间直读(见仓库根 BannedSymbols.txt 与 .editorconfig) -->
+    <PackageReference Include="Microsoft.CodeAnalysis.BannedApiAnalyzers" Version="4.14.0" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <AdditionalFiles Include="BannedSymbols.txt" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 测试子目录交由测试项目编译,主项目不得重复包含 -->
+    <Compile Remove="XsBigData.Migrator.Tests\**" />
+    <Content Remove="XsBigData.Migrator.Tests\**" />
+    <None Remove="XsBigData.Migrator.Tests\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BCrypt.Net-Next" Version="4.2.0" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.11" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.11" />
+    <PackageReference Include="MudBlazor" Version="9.8.0" />
+    <PackageReference Include="MySqlConnector" Version="2.6.2" />
+    <PackageReference Include="Npgsql" Version="10.0.3" />
+    <!-- 审查 N-28:最小 OTel 指标集——Hosting 装配 + Runtime 运行时计数 + OTLP 外发
+         (外发仅在配置 Migrator:OtlpEndpoint 后激活,默认零网络行为) -->
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.12.0" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.12.0" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.12.0" />
+  </ItemGroup>
+
+</Project>

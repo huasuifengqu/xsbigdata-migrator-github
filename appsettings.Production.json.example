@@ -1,0 +1,27 @@
+{
+  // 生产环境配置模板(安全审查 H-4/L-10,2026-09-10):复制为 appsettings.Production.json
+  // (该文件名已被 .gitignore 忽略,不会入库)后填写占位符;AllowedHosts 含占位符能通过校验
+  // 但会拒绝所有真实 Host——务必写入实际值。
+  "AllowedHosts": "请填写实际访问主机名或IP;分号分隔(如 localhost;127.0.0.1;192.168.1.10)",
+  "ConnectionStrings": {
+    "Default": "Host=<PG主机>;Port=5432;Database=xsbigdata;Username=<运行账号>;Password=<强密码>",
+    "LegacyMySql": "Server=<老库主机>;Port=3306;Database=<老库名>;User ID=<只读账号>;Password=<密码>;"
+  },
+  "Migrator": {
+    // 环境防呆(安全审查 H-4):声明"这是生产"——环境被污染成 Development 时启动即失败
+    "EnforceProductionEnvironment": true,
+    // 传输安全三开关:非 Development 默认已开启(HSTS + HTTPS 跳转 + Cookie Secure);
+    // 纯 HTTP 内网部署才需要显式置 false,不留模糊态
+    "UseHsts": true,
+    "RequireHttps": true,
+    "CookieSecure": "Always"
+  },
+  "Forwarded": {
+    // 安全审查 M-4(2026-09-10):二选一,缺省启动即失败——
+    // 反代部署:填代理 IP/CIDR(本机 Nginx 填 "127.0.0.1",多跳再加内部网段);
+    // 无代理直连:仅置 "AllowNoProxy": true 并清空上方两个数组
+    "KnownProxies": [ "127.0.0.1" ],
+    "KnownNetworks": [],
+    "AllowNoProxy": false
+  }
+}

@@ -1,0 +1,99 @@
+@page "/jobs/{Key}"
+@attribute [Authorize(Policy = AppPolicies.Operator)]
+@inject JobStore JobStore
+@inject AuditService Audit
+@inject AuthenticationStateProvider AuthState
+@inject ISnackbar Snackbar
+@inject NavigationManager Nav
+
+<PageTitle>编辑作业 - XsBigData 同步服务</PageTitle>
+
+<MudText Typo="Typo.h5" Class="mb-4">编辑作业:@(job?.Key ?? Key)</MudText>
+
+@if (job is null)
+{
+    <MudAlert Severity="Severity.Warning">作业不存在</MudAlert>
+}
+else
+{
+    <MudPaper Class="pa-6" Style="max-width:640px">
+        <MudForm @ref="form" @bind-IsValid="@isValid">
+            <MudSwitch T="bool" @bind-Value="job.Enabled" Label="启用(停用后 daemon 不再调度)" Class="mb-4" />
+
+            <MudNumericField T="int" @bind-Value="job.IntervalSeconds" Label="同步周期(秒)"
+                             Min="10" Max="86400" Variant="Variant.Outlined" Class="mb-4" />
+
+            @if (job.Kind == "mirror")
+            {
+                <MudTextField T="string" @bind-Value="job.SourceTable" Label="源表" Variant="Variant.Outlined" Class="mb-4" />
+
+                @* P-9:同步模式贯通到 UI——auto 首次判定后固化(技术债清单 3.2/B-10),不再每轮按行数重判;
+                     管理员可在此显式指定模式 *@
+                <MudSelect T="string" @bind-Value="job.Mode" Label="同步模式" Variant="Variant.Outlined" Class="mb-4">
+                    <MudSelectItem Value="@("auto")">auto(自动选择;首次判定后固化)</MudSelectItem>
+                    <MudSelectItem Value="@("full")">full(强制全量刷,适合静态/小表或旧行需更新的表)</MudSelectItem>
+                    <MudSelectItem Value="@("incremental")">incremental(强制增量,需自增列且为主键)</MudSelectItem>
+                </MudSelect>
+                <MudAlert Severity="Severity.Info" Dense Class="mb-4">
+                    增量语义声明:增量只按自增列水位追加,源端对旧行的 UPDATE/DELETE 不会重新同步;
+                    需要旧行最新值或两侧严格对账的表请选 full,并定期用对账手段核对差异。
+                </MudAlert>
+            }
+
+            <MudTextField T="string" @bind-Value="job.Note" Label="备注" Lines="2" Variant="Variant.Outlined" Class="mb-4" />
+
+            <div class="d-flex gap-2">
+                <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="SaveAsync" Disabled="@busy">保存</MudButton>
+                <MudButton Variant="Variant.Outlined" OnClick="@(() => Nav.NavigateTo("/"))">返回</MudButton>
+            </div>
+        </MudForm>
+    </MudPaper>
+}
+
+@code {
+    [Parameter]
+    public string Key { get; set; } = "";
+
+    private SyncJobEntity? job;
+    private MudForm? form;
+    private bool isValid = true;
+    private bool busy;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var key = Uri.UnescapeDataString(Key);
+        job = await JobStore.FindAsync(key);
+    }
+
+    private async Task SaveAsync()
+    {
+        if (job is null)
+        {
+            return;
+        }
+
+        if (job.IntervalSeconds < 10)
+        {
+            Snackbar.Add("周期不得小于 10 秒", Severity.Error);
+            return;
+        }
+
+        busy = true;
+        try
+        {
+            var auth = await AuthState.GetAuthenticationStateAsync();
+            var username = auth.User.FindFirst(AppClaimTypes.Username)?.Value ?? "?";
+            await JobStore.SaveAsync(job, username, auth.User);
+            await Audit.WriteAsync(
+                Guid.TryParse(auth.User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var id) ? id : null,
+                "修改作业配置",
+                $"作业 {job.Key},周期 {job.IntervalSeconds}s,模式 {job.Mode},启用 {job.Enabled}");
+            Snackbar.Add("已保存,下一调度周期生效", Severity.Success);
+            Nav.NavigateTo("/");
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+}
