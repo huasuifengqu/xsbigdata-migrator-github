@@ -17,7 +17,8 @@ public sealed class SensorLiveExecutor(
     ControlDatabase database,
     ControlOptions options,
     BatchCoordinator coordinator,
-    WorkerLease lease)
+    WorkerLease lease,
+    PartitionRequester partitionRequester)
 {
     private const string ConversionVersion = "sensor-v1";
     private static readonly Regex NumericPattern = new(SensorValue.PgRegex, RegexOptions.Compiled);
@@ -269,17 +270,36 @@ public sealed class SensorLiveExecutor(
         }
 
         await using var conn = await database.OpenAsync(ct);
+        var missing = new List<DateTime>();
         foreach (var month in months)
         {
-            var name = $"sensor_readings_{month:yyyy_MM}";
-            await using var cmd = new NpgsqlCommand("SELECT to_regclass($1) IS NOT NULL", conn);
-            cmd.Parameters.AddWithValue($"public.{name}");
-            if (await cmd.ExecuteScalarAsync(ct) is not true)
+            if (!await PartitionExistsAsync(conn, month, ct))
             {
-                throw new ControlException(ControlErrors.Unavailable,
-                    $"missing-partition:{name};保留检查点,等待主系统补建分区");
+                missing.Add(month);
             }
         }
+
+        if (missing.Count > 0)
+        {
+            await partitionRequester.TryEnsureAsync("sensor_readings", missing.Min(), missing.Max(), ct);
+            await using var recheck = await database.OpenAsync(ct);
+            foreach (var month in missing)
+            {
+                if (!await PartitionExistsAsync(recheck, month, ct))
+                {
+                    throw new ControlException(ControlErrors.Unavailable,
+                        $"missing-partition:sensor_readings_{month:yyyy_MM};保留检查点,等待主系统补建分区");
+                }
+            }
+        }
+    }
+
+    private static async Task<bool> PartitionExistsAsync(
+        NpgsqlConnection conn, DateTime month, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("SELECT to_regclass($1) IS NOT NULL", conn);
+        cmd.Parameters.AddWithValue($"public.sensor_readings_{month:yyyy_MM}");
+        return await cmd.ExecuteScalarAsync(ct) is true;
     }
 
     private async Task EnsureInfrastructureAsync(NpgsqlConnection pg, CancellationToken ct)

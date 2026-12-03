@@ -34,6 +34,12 @@ public sealed record ControlOptions
     /// <summary>启动时自动执行迁移(仅迁移角色/开发环境);生产建议 false 并单独执行。</summary>
     public bool MigrateOnStart { get; init; } = true;
 
+    /// <summary>主系统内部分区补建入口基址(空 = 不请求,缺分区即等待)。</summary>
+    public string PartitionApiBaseUrl { get; init; } = string.Empty;
+
+    /// <summary>分区补建内部密钥(与主系统 Etl:PartitionApiKey 一致)。</summary>
+    public string PartitionApiKey { get; init; } = string.Empty;
+
     /// <summary>老库连接串(Worker 专用只读身份)。</summary>
     public string LegacyMySqlConnectionString { get; init; } = string.Empty;
 

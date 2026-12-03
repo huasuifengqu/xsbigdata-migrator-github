@@ -27,6 +27,8 @@ public static class ControlServiceCollectionExtensions
                 ?? string.Empty,
             LegacySensorDatabase = config["Control:LegacySensorDatabase"] ?? "kyzhty_new",
             LegacySensorTable = config["Control:LegacySensorTable"] ?? "yw_c_sensordata_tbl",
+            PartitionApiBaseUrl = config["Control:PartitionApiBaseUrl"] ?? string.Empty,
+            PartitionApiKey = config["Control:PartitionApiKey"] ?? string.Empty,
         };
 
         services.AddSingleton(options);
@@ -39,6 +41,7 @@ public static class ControlServiceCollectionExtensions
         services.AddSingleton<MirrorIncrementalExecutor>();
         services.AddSingleton<SensorLiveExecutor>();
         services.AddSingleton<LegacyImportService>();
+        services.AddSingleton<PartitionRequester>();
         return services;
     }
 }
