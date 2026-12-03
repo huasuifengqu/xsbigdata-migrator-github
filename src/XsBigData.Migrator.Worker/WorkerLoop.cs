@@ -27,7 +27,7 @@ public sealed class WorkerLoop(
         }
         else
         {
-            await database.VerifyVersionAsync(3, stoppingToken);
+            await database.VerifyVersionAsync(4, stoppingToken);
         }
 
         await lease.HeartbeatAsync("etl", stoppingToken);
@@ -104,7 +104,6 @@ public sealed class WorkerLoop(
         var renewTask = RenewLoopAsync(claimed.AttemptId, renewCts.Token);
         try
         {
-            await WorkerFaults.TriggerAsync("after-read", ct);
             ExecutorOutcome outcome;
             try
             {
@@ -117,9 +116,10 @@ public sealed class WorkerLoop(
             }
             catch (ControlException ex) when (ex.Message.StartsWith("missing-partition:", StringComparison.Ordinal))
             {
-                // 缺分区:保留已提交检查点,请求失败等待主系统补建(S1-08 适配器)
+                // 原请求保留已提交检查点，延后重新领取。
                 logger.LogWarning("请求 {Request} 等待分区:{Message}", claimed.RequestId, ex.Message);
-                await lease.FinishAsync(claimed, AttemptStatus.Failed, ex.Message, ct);
+                await lease.FinishAsync(claimed, AttemptStatus.Interrupted, ex.Message, ct,
+                    retryDelay: TimeSpan.FromSeconds(10));
                 return;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -135,7 +135,6 @@ public sealed class WorkerLoop(
                 return;
             }
 
-            await WorkerFaults.TriggerAsync("after-commit", ct);
             await WorkerFaults.TriggerAsync("before-finalize", ct);
             var finished = await lease.FinishAsync(claimed, outcome.Status, outcome.Error, ct);
             if (!finished)
@@ -168,41 +167,6 @@ public sealed class WorkerLoop(
             {
                 return;
             }
-        }
-    }
-}
-
-/// <summary>外部可触发的 Worker 故障点(测试用;生产未配置时零行为)。</summary>
-public static class WorkerFaults
-{
-    public static async Task TriggerAsync(string point, CancellationToken ct)
-    {
-        if (!string.Equals(Environment.GetEnvironmentVariable("XSBIGDATA_TEST_FAULT_POINT"), point,
-                StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        var directory = Environment.GetEnvironmentVariable("XSBIGDATA_TEST_FAULT_DIR")
-            ?? Path.Combine(Path.GetTempPath(), "xsbigdata-faults");
-        Directory.CreateDirectory(directory);
-        await File.WriteAllTextAsync(Path.Combine(directory, point + ".ready"), DateTime.UtcNow.ToString("O"), ct);
-        if (string.Equals(Environment.GetEnvironmentVariable("XSBIGDATA_TEST_FAULT_MODE"), "throw",
-                StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException($"模拟故障:{point}");
-        }
-
-        var go = Path.Combine(directory, point + ".go");
-        var deadline = DateTime.UtcNow.AddSeconds(120);
-        while (!File.Exists(go))
-        {
-            if (DateTime.UtcNow > deadline)
-            {
-                throw new TimeoutException($"故障点 {point} 等待外部放行超时");
-            }
-
-            await Task.Delay(100, ct);
         }
     }
 }

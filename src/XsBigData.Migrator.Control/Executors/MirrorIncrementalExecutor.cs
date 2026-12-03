@@ -63,23 +63,32 @@ public sealed class MirrorIncrementalExecutor(
             await EnsureBadRowsAsync(pg, ct);
         }
 
-        var upperBound = await QueryUpperBoundAsync(mySql, databaseName, table, info.AutoIncColumn!, ct)
-            ?? throw new ControlException(ControlErrors.NeedsReconciliation,
-                $"{table} 自增键最大值超出 bigint 水位范围,停在已提交检查点");
+        var scan = await coordinator.GetScanProgressAsync(claimed, options.OverlapIds, options.BatchSize,
+            async () => await QueryUpperBoundAsync(mySql, databaseName, table, info.AutoIncColumn!, ct)
+                ?? throw new ControlException(ControlErrors.NeedsReconciliation,
+                    $"{table} 自增键最大值超出 bigint 水位范围,停在已提交检查点"), ct);
+        var upperBound = scan.Upper;
+        var pendingPageEnd = scan.PendingPageEnd;
 
         var staging = await EnsureStagingAsync(claimed.AttemptId, columns, ct);
         var pkBare = info.PrimaryKey[0].ToLowerInvariant();
         var committed = claimed.Checkpoint;
-        var scanCursor = Math.Max(0, committed - options.OverlapIds);
+        var scanCursor = scan.Cursor;
         var stepNo = 1;
-        var seqNo = 0;
+        var seqNo = scan.CompletedPages;
         var total = BatchCounts.Empty;
         logger.LogInformation("镜像 {Table}:检查点 {Checkpoint},本轮上界 {Upper},起始游标 {Cursor}",
             table, committed, upperBound, scanCursor);
 
         while (true)
         {
-            var page = await ReadPageAsync(mySql, databaseName, table, columns, info, scanCursor, upperBound, ct);
+            var page = await ReadPageAsync(mySql, databaseName, table, columns, info, scanCursor, pendingPageEnd ?? upperBound,
+                scan.PageSize, ct);
+            if (pendingPageEnd is { } plannedEnd && page.LastSourceKey != plannedEnd)
+            {
+                throw new ControlException(ControlErrors.NeedsReconciliation, $"源页结束键与已登记批次不符: {plannedEnd}");
+            }
+
             if (page.Rows.Count == 0 && page.BadRows.Count == 0)
             {
                 break;
@@ -90,7 +99,7 @@ public sealed class MirrorIncrementalExecutor(
                 table, seqNo + 1, page.Rows.Count, page.BadRows.Count, pageMaxId);
             seqNo++;
             var batchId = await coordinator.EnsurePlanAsync(
-                claimed, stepNo, seqNo, scanCursor, pageMaxId, ConversionVersion, ct);
+                claimed, stepNo, seqNo, scanCursor, pageMaxId, ConversionVersion, ct, checkpointBefore: committed);
 
             var result = await coordinator.ExecuteAsync(
                 batchId, claimed, pageMaxId, upperBound, null,
@@ -100,13 +109,15 @@ public sealed class MirrorIncrementalExecutor(
 
             total = total.Add(result.Counts);
             scanCursor = pageMaxId;
+            committed = result.CheckpointAfter;
+            pendingPageEnd = null;
 
             if (await lease.IsCancelRequestedAsync(claimed.RequestId, ct))
             {
                 return ExecutorOutcome.Canceled(total);
             }
 
-            if (page.Rows.Count + page.BadRows.Count < options.BatchSize || scanCursor >= upperBound)
+            if (scanCursor >= upperBound)
             {
                 break;
             }
@@ -125,12 +136,12 @@ public sealed class MirrorIncrementalExecutor(
 
     private async Task<PageData> ReadPageAsync(
         MySqlConnection mySql, string databaseName, string table, List<MirrorColumn> columns,
-        LegacyTableInfo info, long fromExclusive, long toInclusive, CancellationToken ct)
+        LegacyTableInfo info, long fromExclusive, long toInclusive, int pageSize, CancellationToken ct)
     {
         var autoColumn = info.AutoIncColumn!;
         var autoIndex = columns.FindIndex(c => c.SourceName == autoColumn);
         var selectList = string.Join(", ", columns.Select(c => MirrorSync.MySqlIdent(c.SourceName)));
-        var rows = new List<(long, object?[])>((int)options.BatchSize);
+        var rows = new List<(long, object?[])>(pageSize);
         var badRows = new List<BadRow>();
         var lastKey = fromExclusive;
 
@@ -140,7 +151,7 @@ public sealed class MirrorIncrementalExecutor(
                           $"ORDER BY {MirrorSync.MySqlIdent(autoColumn)} LIMIT @n";
         cmd.Parameters.AddWithValue("@w", fromExclusive);
         cmd.Parameters.AddWithValue("@u", toInclusive);
-        cmd.Parameters.AddWithValue("@n", options.BatchSize);
+        cmd.Parameters.AddWithValue("@n", pageSize);
         cmd.CommandTimeout = 300;
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))

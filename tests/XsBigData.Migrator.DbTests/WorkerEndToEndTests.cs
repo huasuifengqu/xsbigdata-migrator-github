@@ -13,6 +13,7 @@ public sealed class WorkerEndToEndTests
 {
     [Theory]
     [InlineData("after-read")]
+    [InlineData("before-commit")]
     [InlineData("after-commit")]
     [InlineData("before-finalize")]
     public async Task Mirror_KillAtFaultPoint_SecondWorkerTakesOver_ByOriginalRequestId(string point)
@@ -45,6 +46,9 @@ public sealed class WorkerEndToEndTests
         await using var workerA = WorkerProcessHarness.Start(workerDll, "worker-a",
             WorkerEnv(pg, my, "worker-a", point, faultDir));
         await FaultInjection.WaitReadyAsync(point, TimeSpan.FromSeconds(90));
+        var paused = await requests.GetAsync(accepted.RequestId);
+        Assert.Equal(point switch { "after-commit" => 1, "before-finalize" => 3, _ => 0 },
+            paused!.Batches.Count);
         workerA.Kill();
         Assert.True(workerA.HasExited);
 
@@ -65,6 +69,17 @@ public sealed class WorkerEndToEndTests
         Assert.Equal(6L, await SampleData.ScalarAsync(conn, "SELECT max(\"id\") FROM legacy_mirror.\"yw_test_table\""));
         Assert.Equal(6L, await SampleData.ScalarAsync(conn,
             "SELECT cursor_value FROM control.checkpoint WHERE checkpoint_key = 'mirror/yw_test_table/default'"));
+
+        if (point == "after-commit")
+        {
+            var rerun = await requests.SubmitAsync(new ActorContext("e2e", ActorRole.Operator),
+                new SubmitRequest("mirror/yw_test_table", "e2e-rerun"), TriggerSource.Cli);
+            var repeated = await WaitTerminalAsync(requests, rerun.RequestId, TimeSpan.FromSeconds(30));
+            Assert.Equal("succeeded", repeated.Status);
+            Assert.Equal(6, repeated.Batches.Sum(b => b.UnchangedRows));
+            Assert.Equal(0, repeated.Batches.Sum(b => b.InsertedRows + b.UpdatedRows));
+            Assert.All(repeated.Batches, b => Assert.Equal(6L, b.CheckpointAfter));
+        }
     }
 
     [Fact]
@@ -80,10 +95,11 @@ public sealed class WorkerEndToEndTests
             await SampleData.InsertSensorRowsAsync(mc, "yw_c_sensordata_tbl",
             [
                 (1, 9001, "S-9001", new DateTime(2026, 11, 30, 23, 59, 0), "12.5"),
-                (2, 9001, "S-9001", new DateTime(2026, 12, 1, 0, 1, 0), "12.8"),
-                (3, 9999, "S-9999", new DateTime(2026, 12, 1, 8, 0, 0), "7.0"),
-                (4, 9001, "S-9001", new DateTime(2026, 12, 1, 8, 1, 0), "abc"),
-                (5, 9001, "S-9001", new DateTime(2030, 1, 1, 0, 0, 0), "9.9"),
+                (2, 9001, "S-9001", new DateTime(2026, 11, 30, 23, 59, 0), "13.5"),
+                (3, 9001, "S-9001", new DateTime(2026, 12, 1, 0, 1, 0), "12.8"),
+                (4, 9999, "S-9999", new DateTime(2026, 12, 1, 8, 0, 0), "7.0"),
+                (5, 9001, "S-9001", new DateTime(2026, 12, 1, 8, 1, 0), "abc"),
+                (6, 9001, "S-9001", new DateTime(2030, 1, 1, 0, 0, 0), "9.9"),
             ]);
         }
 
@@ -124,7 +140,11 @@ public sealed class WorkerEndToEndTests
         Assert.Equal(2L, await SampleData.ScalarAsync(conn, "SELECT count(*) FROM sensor_readings"));
         Assert.Equal(3L, await SampleData.ScalarAsync(conn,
             "SELECT count(*) FROM legacy_mirror.quarantine_readings"));
-        Assert.Equal(5L, await SampleData.ScalarAsync(conn,
+        Assert.Equal(1L, await SampleData.ScalarAsync(conn, """
+            SELECT count(*) FROM legacy_mirror.sensor_conflict_evidence
+            WHERE legacy_id = 2 AND existing_value = 12.5 AND incoming_value = 13.5
+            """));
+        Assert.Equal(6L, await SampleData.ScalarAsync(conn,
             "SELECT cursor_value FROM control.checkpoint WHERE checkpoint_key = '$sensorReadings/live/default'"));
     }
 
@@ -173,7 +193,6 @@ public sealed class WorkerEndToEndTests
             ["Control__HeartbeatSeconds"] = "1",
             ["Control__ClaimPollSeconds"] = "1",
             ["Control__BatchSize"] = "2",
-            ["Control__OverlapIds"] = "0",
             ["Control__MigrateOnStart"] = "false",
             ["Logging__LogLevel__Default"] = "Information",
         };

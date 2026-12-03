@@ -44,8 +44,32 @@ public sealed class ControlPlaneTests
             await using var cmd = new NpgsqlCommand("SELECT count(*), max(version) FROM control.schema_migration", conn);
             await using var reader = await cmd.ExecuteReaderAsync();
             await reader.ReadAsync();
-            Assert.Equal(3, reader.GetInt32(0));
-            Assert.Equal(3, reader.GetInt32(1));
+            Assert.Equal(4, reader.GetInt32(0));
+            Assert.Equal(4, reader.GetInt32(1));
+        }
+    }
+
+    [Fact]
+    public async Task Migration_AcceptsLegacyCrlfChecksum_AndRejectsChangedContent()
+    {
+        var (pg, db) = await MigratedAsync();
+        await using (pg)
+        {
+            var assembly = typeof(ControlDatabase).Assembly;
+            var resource = assembly.GetManifestResourceNames().Single(n => n.EndsWith(".001_control_schema.sql", StringComparison.Ordinal));
+            using var script = new StreamReader(assembly.GetManifestResourceStream(resource)!);
+            var crlf = (await script.ReadToEndAsync()).Replace("\r\n", "\n").Replace("\n", "\r\n");
+            var oldChecksum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(crlf)));
+
+            await using var conn = await pg.OpenAsync();
+            await using var update = new NpgsqlCommand("UPDATE control.schema_migration SET checksum = $1 WHERE version = 1", conn);
+            update.Parameters.AddWithValue(oldChecksum);
+            await update.ExecuteNonQueryAsync();
+            Assert.Equal(4, await db.MigrateAsync());
+
+            update.Parameters[0].Value = new string('0', oldChecksum.Length);
+            await update.ExecuteNonQueryAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => db.MigrateAsync());
         }
     }
 

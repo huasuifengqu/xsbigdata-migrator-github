@@ -48,6 +48,8 @@ GRANT INSERT ON control.request_resource TO migrator_web;
 GRANT SELECT ON ALL TABLES IN SCHEMA control TO migrator_worker;
 GRANT INSERT, UPDATE ON control.attempt TO migrator_worker;
 GRANT INSERT, UPDATE ON control.request TO migrator_worker;
+GRANT UPDATE ON control.schedule_pointer TO migrator_worker;
+GRANT INSERT ON control.request_resource TO migrator_worker;
 GRANT INSERT ON control.batch_plan TO migrator_worker;
 GRANT INSERT, UPDATE ON control.resource TO migrator_worker;
 GRANT INSERT, UPDATE ON control.worker_instance TO migrator_worker;
@@ -59,6 +61,7 @@ GRANT EXECUTE ON FUNCTION control.finish_batch(uuid, uuid, bigint, bigint, bigin
 
 -- 目标数据写权限(仅明确列出的表;禁止写 alert/control 之外的主系统表)
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA legacy_mirror TO migrator_worker;
+GRANT USAGE ON SEQUENCE legacy_mirror.sensor_conflict_evidence_id_seq TO migrator_worker;
 GRANT SELECT, INSERT, UPDATE ON sensors, sensor_readings TO migrator_worker;
 GRANT INSERT ON alert_events TO migrator_worker;
 

@@ -70,7 +70,10 @@ public sealed class ControlDatabase(string connectionString)
             {
                 if (applied.TryGetValue(v, out var existing))
                 {
-                    if (!string.Equals(existing, checksum, StringComparison.OrdinalIgnoreCase))
+                    // v3 按检出时的换行计算校验和，允许同一 SQL 从 CRLF 制品升级到 LF 制品。
+                    if (!string.Equals(existing, checksum, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(existing, Checksum(sql.Replace("\n", "\r\n", StringComparison.Ordinal)),
+                            StringComparison.OrdinalIgnoreCase))
                     {
                         throw new InvalidOperationException(
                             $"控制库迁移 {v}_{name} 校验和不一致:已应用 {existing},当前 {checksum}。禁止修改已发布迁移,请新增版本。");
@@ -141,9 +144,11 @@ public sealed class ControlDatabase(string connectionString)
             using var stream = assembly.GetManifestResourceStream(resource)
                 ?? throw new InvalidOperationException($"无法读取迁移资源:{resource}");
             using var reader = new StreamReader(stream, Encoding.UTF8);
-            var sql = reader.ReadToEnd();
-            var checksum = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sql))).ToLowerInvariant();
-            yield return (version, file[(underscore + 1)..^4], sql, checksum);
+            var sql = reader.ReadToEnd().Replace("\r\n", "\n", StringComparison.Ordinal);
+            yield return (version, file[(underscore + 1)..^4], sql, Checksum(sql));
         }
     }
+
+    private static string Checksum(string sql) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sql))).ToLowerInvariant();
 }

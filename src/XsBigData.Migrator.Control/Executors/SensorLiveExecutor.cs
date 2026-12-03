@@ -42,16 +42,13 @@ public sealed class SensorLiveExecutor(
         var liveDb = options.LegacySensorDatabase;
         var liveTable = options.LegacySensorTable;
         var upperTime = UpperBound();
-        await using (var pg = await database.OpenAsync(ct))
-        {
-            await EnsureInfrastructureAsync(pg, ct);
-        }
-
-        var upperId = await QueryUpperBoundAsync(mySql, liveDb, liveTable, ct);
-        var staging = await EnsureStagingAsync(claimed.AttemptId, ct);
+        var scan = await coordinator.GetScanProgressAsync(claimed, options.OverlapIds, options.BatchSize,
+            () => QueryUpperBoundAsync(mySql, liveDb, liveTable, ct), ct);
+        var upperId = scan.Upper;
         var committed = claimed.Checkpoint;
-        var scanCursor = Math.Max(0, committed - options.OverlapIds);
-        var seqNo = 0;
+        var scanCursor = scan.Cursor;
+        var seqNo = scan.CompletedPages;
+        var pendingPageEnd = scan.PendingPageEnd;
         var total = BatchCounts.Empty;
 
         while (true)
@@ -65,8 +62,8 @@ public sealed class SensorLiveExecutor(
                     WHERE ID > @w AND ID <= @u ORDER BY ID LIMIT @n
                     """;
                 cmd.Parameters.AddWithValue("@w", scanCursor);
-                cmd.Parameters.AddWithValue("@u", upperId);
-                cmd.Parameters.AddWithValue("@n", options.BatchSize);
+                cmd.Parameters.AddWithValue("@u", pendingPageEnd ?? upperId);
+                cmd.Parameters.AddWithValue("@n", scan.PageSize);
                 cmd.CommandTimeout = 300;
                 await using var reader = await cmd.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))
@@ -78,6 +75,11 @@ public sealed class SensorLiveExecutor(
                         reader.GetDateTime(3),
                         reader.IsDBNull(4) ? null : reader.GetString(4)));
                 }
+            }
+
+            if (pendingPageEnd is { } plannedEnd && (page.Count == 0 || page[^1].Id != plannedEnd))
+            {
+                throw new ControlException(ControlErrors.NeedsReconciliation, $"源页结束键与已登记批次不符: {plannedEnd}");
             }
 
             if (page.Count == 0)
@@ -92,21 +94,23 @@ public sealed class SensorLiveExecutor(
 
             seqNo++;
             var batchId = await coordinator.EnsurePlanAsync(
-                claimed, 1, seqNo, scanCursor, pageMaxId, ConversionVersion, ct);
+                claimed, 1, seqNo, scanCursor, pageMaxId, ConversionVersion, ct, checkpointBefore: committed);
             var result = await coordinator.ExecuteAsync(
-                batchId, claimed, pageMaxId, pageMaxId, null,
-                (conn, tx, innerCt) => WriteBatchAsync(conn, tx, staging, page.Count, classified, innerCt),
+                batchId, claimed, pageMaxId, upperId, null,
+                (conn, tx, innerCt) => WriteBatchAsync(conn, tx, page.Count, classified, innerCt),
                 ct);
 
             total = total.Add(result.Counts);
             scanCursor = pageMaxId;
+            committed = result.CheckpointAfter;
+            pendingPageEnd = null;
 
             if (await lease.IsCancelRequestedAsync(claimed.RequestId, ct))
             {
                 return ExecutorOutcome.Canceled(total);
             }
 
-            if (page.Count < options.BatchSize || scanCursor >= upperId)
+            if (scanCursor >= upperId)
             {
                 break;
             }
@@ -163,14 +167,22 @@ public sealed class SensorLiveExecutor(
     }
 
     private async Task<BatchCounts> WriteBatchAsync(
-        NpgsqlConnection conn, NpgsqlTransaction tx, string staging, int scanned, Classification l, CancellationToken ct)
+        NpgsqlConnection conn, NpgsqlTransaction tx, int scanned, Classification l, CancellationToken ct)
     {
+        const string staging = "pg_temp.migrator_sensor_page";
         const string names = "legacy_id, sensor_id, recorded_at, value";
         if (l.Good.Count > 0)
         {
-            await using (var clear = new NpgsqlCommand($"TRUNCATE {staging}", conn, tx))
+            await using (var stage = new NpgsqlCommand("""
+                CREATE TEMP TABLE migrator_sensor_page (
+                    legacy_id bigint PRIMARY KEY,
+                    sensor_id integer NOT NULL,
+                    recorded_at timestamp NOT NULL,
+                    value double precision NOT NULL
+                ) ON COMMIT DROP
+                """, conn, tx))
             {
-                await clear.ExecuteNonQueryAsync(ct);
+                await stage.ExecuteNonQueryAsync(ct);
             }
 
             await using (var writer = await conn.BeginBinaryImportAsync(
@@ -187,21 +199,6 @@ public sealed class SensorLiveExecutor(
 
                 await writer.CompleteAsync(ct);
             }
-
-            // 同设备同时间但值不同:留下双方原始值与裁决依据(先提交者保留)
-            await using (var evidence = new NpgsqlCommand($"""
-                INSERT INTO legacy_mirror.sensor_conflict_evidence
-                    (sensor_id, recorded_at, existing_value, incoming_value, source_table, legacy_id)
-                SELECT s.sensor_id, s.recorded_at, r.value, s.value, $1, s.legacy_id
-                FROM {staging} s
-                JOIN sensor_readings r ON r.sensor_id = s.sensor_id AND r.recorded_at = s.recorded_at
-                WHERE r.value IS DISTINCT FROM s.value
-                ON CONFLICT (sensor_id, recorded_at, legacy_id) DO NOTHING
-                """, conn, tx))
-            {
-                evidence.Parameters.AddWithValue(l.LegacyTable);
-                await evidence.ExecuteNonQueryAsync(ct);
-            }
         }
 
         long inserted = 0;
@@ -215,6 +212,21 @@ public sealed class SensorLiveExecutor(
                 ON CONFLICT (sensor_id, recorded_at) DO NOTHING
                 """, conn, tx);
             inserted = await good.ExecuteNonQueryAsync(ct);
+
+            // 同设备同时间但值不同:留下双方原始值与裁决依据(先提交者保留)
+            await using (var evidence = new NpgsqlCommand($"""
+                INSERT INTO legacy_mirror.sensor_conflict_evidence
+                    (sensor_id, recorded_at, existing_value, incoming_value, source_table, legacy_id)
+                SELECT s.sensor_id, s.recorded_at, r.value, s.value, $1, s.legacy_id
+                FROM {staging} s
+                JOIN sensor_readings r ON r.sensor_id = s.sensor_id AND r.recorded_at = s.recorded_at
+                WHERE r.value IS DISTINCT FROM s.value
+                ON CONFLICT (sensor_id, recorded_at, source_table, legacy_id) DO NOTHING
+                """, conn, tx))
+            {
+                evidence.Parameters.AddWithValue(l.LegacyTable);
+                await evidence.ExecuteNonQueryAsync(ct);
+            }
         }
 
         long quarantinedNew = 0;
@@ -281,10 +293,10 @@ public sealed class SensorLiveExecutor(
 
         if (missing.Count > 0)
         {
-            await partitionRequester.TryEnsureAsync("sensor_readings", missing.Min(), missing.Max(), ct);
             await using var recheck = await database.OpenAsync(ct);
             foreach (var month in missing)
             {
+                await partitionRequester.TryEnsureAsync("sensor_readings", month, month, ct);
                 if (!await PartitionExistsAsync(recheck, month, ct))
                 {
                     throw new ControlException(ControlErrors.Unavailable,
@@ -297,58 +309,15 @@ public sealed class SensorLiveExecutor(
     private static async Task<bool> PartitionExistsAsync(
         NpgsqlConnection conn, DateTime month, CancellationToken ct)
     {
-        await using var cmd = new NpgsqlCommand("SELECT to_regclass($1) IS NOT NULL", conn);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT FROM pg_inherits
+                WHERE inhparent = to_regclass('public.sensor_readings')
+                  AND inhrelid = to_regclass($1) AND NOT inhdetachpending
+            )
+            """, conn);
         cmd.Parameters.AddWithValue($"public.sensor_readings_{month:yyyy_MM}");
         return await cmd.ExecuteScalarAsync(ct) is true;
-    }
-
-    private async Task EnsureInfrastructureAsync(NpgsqlConnection pg, CancellationToken ct)
-    {
-        await using var cmd = new NpgsqlCommand("""
-            CREATE SCHEMA IF NOT EXISTS legacy_mirror;
-            CREATE TABLE IF NOT EXISTS legacy_mirror.legacy_device_map (
-                legacy_device_id bigint PRIMARY KEY,
-                legacy_code      text,
-                sensor_id        integer NOT NULL,
-                source           text NOT NULL DEFAULT 'auto',
-                mapped_at        timestamp NOT NULL DEFAULT now()
-            );
-            CREATE TABLE IF NOT EXISTS legacy_mirror.sensor_conflict_evidence (
-                id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                sensor_id      integer NOT NULL,
-                recorded_at    timestamp NOT NULL,
-                existing_value double precision,
-                incoming_value double precision,
-                source_table   text NOT NULL,
-                legacy_id      bigint NOT NULL,
-                observed_at    timestamptz NOT NULL DEFAULT now(),
-                UNIQUE (sensor_id, recorded_at, legacy_id)
-            );
-            """, pg);
-        await cmd.ExecuteNonQueryAsync(ct);
-
-        await new SensorReadingPipeline(
-                Microsoft.Extensions.Options.Options.Create(
-                    new MigratorOptions { BatchSize = options.BatchSize, CreateAheadMonths = 3 }),
-                Microsoft.Extensions.Logging.Abstractions.NullLogger<SensorReadingPipeline>.Instance)
-            .EnsureInfrastructureAsync(pg, ct);
-    }
-
-    private async Task<string> EnsureStagingAsync(Guid attemptId, CancellationToken ct)
-    {
-        var name = "staging." + MirrorSync.Guard("s_" + attemptId.ToString("N"));
-        await using var conn = await database.OpenAsync(ct);
-        await using var cmd = new NpgsqlCommand($"""
-            CREATE SCHEMA IF NOT EXISTS staging;
-            CREATE TABLE IF NOT EXISTS {name} (
-                legacy_id bigint PRIMARY KEY,
-                sensor_id integer NOT NULL,
-                recorded_at timestamp without time zone NOT NULL,
-                value double precision
-            );
-            """, conn);
-        await cmd.ExecuteNonQueryAsync(ct);
-        return name;
     }
 
     private static async Task<long> QueryUpperBoundAsync(

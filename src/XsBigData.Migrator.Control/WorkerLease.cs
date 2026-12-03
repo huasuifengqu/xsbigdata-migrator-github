@@ -339,7 +339,8 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
     }
 
     public async Task<bool> FinishAsync(
-        ClaimedRequest claimed, AttemptStatus status, string? error, CancellationToken ct = default)
+        ClaimedRequest claimed, AttemptStatus status, string? error, CancellationToken ct = default,
+        TimeSpan? retryDelay = null)
     {
         await using var conn = await database.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -380,8 +381,10 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
         };
         await using (var request = new NpgsqlCommand("""
             UPDATE control.request
-            SET status = $2,
-                finished_at = CASE WHEN $2 IN ('succeeded', 'failed', 'canceled') THEN now() ELSE finished_at END,
+            SET status = CASE WHEN $2 = 'queued' AND cancel_requested_at IS NOT NULL THEN 'canceled' ELSE $2 END,
+                finished_at = CASE WHEN $2 <> 'queued' OR cancel_requested_at IS NOT NULL THEN now() ELSE finished_at END,
+                next_eligible_at = CASE WHEN $2 = 'queued' AND cancel_requested_at IS NULL
+                                       THEN now() + make_interval(secs => $4) END,
                 last_error = $3
             WHERE request_id = $1 AND status IN ('running', 'cancel-requested')
             """, conn, tx))
@@ -389,6 +392,7 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
             request.Parameters.AddWithValue(claimed.RequestId);
             request.Parameters.AddWithValue(requestStatus);
             request.Parameters.AddWithValue((object?)error ?? DBNull.Value);
+            request.Parameters.AddWithValue(retryDelay?.TotalSeconds ?? 0);
             await request.ExecuteNonQueryAsync(ct);
         }
 

@@ -82,7 +82,7 @@ public sealed class RequestService(ControlDatabase database, ControlStore store)
         await using var conn = await database.OpenAsync(ct);
         string? queueReason;
         await using (var head = new NpgsqlCommand("""
-            SELECT r.status, r.next_eligible_at
+            SELECT r.status, r.next_eligible_at, r.last_error
             FROM control.request r WHERE r.request_id = $1
             """, conn))
         {
@@ -93,9 +93,14 @@ public sealed class RequestService(ControlDatabase database, ControlStore store)
                 return null;
             }
 
-            queueReason = reader.GetString(0) == "queued"
-                ? (reader.IsDBNull(1) ? "排队中" : $"等待资源空闲(可领取时间 {reader.GetDateTime(1):O})")
-                : null;
+            queueReason = null;
+            if (reader.GetString(0) == "queued")
+            {
+                var lastError = reader.IsDBNull(2) ? null : reader.GetString(2);
+                queueReason = lastError?.StartsWith("missing-partition:", StringComparison.Ordinal) == true
+                    ? lastError
+                    : reader.IsDBNull(1) ? "排队中" : $"等待资源空闲(可领取时间 {reader.GetDateTime(1):O})";
+            }
         }
 
         RequestView? view = null;

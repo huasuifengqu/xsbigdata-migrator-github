@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using NpgsqlTypes;
 using Npgsql;
 using XsBigData.Contracts.Control;
 
@@ -20,6 +21,81 @@ public sealed class BatchCoordinator(ControlDatabase database)
         return new Guid(hash.AsSpan(0, 16));
     }
 
+    public sealed record ScanProgress(long Cursor, long Upper, int PageSize, int CompletedPages, long? PendingPageEnd);
+
+    public async Task<ScanProgress> GetScanProgressAsync(
+        ClaimedRequest claimed, long overlap, int pageSize, Func<Task<long>> readUpper, CancellationToken ct)
+    {
+        await using var conn = await database.OpenAsync(ct);
+        await using var read = new NpgsqlCommand("""
+            SELECT r.scan_start, r.scan_upper, r.scan_page_size, p.seq_no, p.input_from, p.input_to, p.committed
+            FROM control.request r
+            LEFT JOIN LATERAL (
+                SELECT p.seq_no, p.input_from, p.input_to, c.batch_id IS NOT NULL AS committed
+                FROM control.batch_plan p LEFT JOIN control.batch_commit c USING (batch_id)
+                WHERE p.request_id = r.request_id AND p.step_no = 1
+                ORDER BY p.seq_no DESC LIMIT 1
+            ) p ON true
+            WHERE r.request_id = $1
+            """, conn);
+        read.Parameters.AddWithValue(claimed.RequestId);
+
+        long? start;
+        long upper;
+        int pages;
+        long? cursor = null;
+        long? pendingEnd = null;
+        await using (var reader = await read.ExecuteReaderAsync(ct))
+        {
+            await reader.ReadAsync(ct);
+            start = reader.IsDBNull(0) ? null : reader.GetInt64(0);
+            upper = reader.IsDBNull(1) ? 0 : reader.GetInt64(1);
+            pageSize = reader.IsDBNull(2) ? pageSize : reader.GetInt32(2);
+            pages = reader.IsDBNull(3) ? 0 : reader.GetInt32(3);
+            if (pages > 0)
+            {
+                var committed = reader.GetBoolean(6);
+                cursor = reader.GetInt64(committed ? 5 : 4);
+                if (!committed)
+                {
+                    pendingEnd = reader.GetInt64(5);
+                    pages--;
+                }
+            }
+        }
+
+        if (start is null)
+        {
+            var sourceUpper = Math.Max(await readUpper(), pendingEnd ?? 0);
+            await using var freeze = new NpgsqlCommand("""
+                UPDATE control.request r
+                SET scan_start = COALESCE(scan_start, $2),
+                    scan_upper = COALESCE(scan_upper, $3),
+                    scan_page_size = COALESCE(scan_page_size, $4)
+                WHERE r.request_id = $1 AND r.status = 'running'
+                  AND EXISTS (SELECT FROM control.attempt a WHERE a.attempt_id = $5
+                              AND a.request_id = r.request_id AND a.status = 'running' AND a.lease_until > now())
+                RETURNING scan_start, scan_upper, scan_page_size
+                """, conn);
+            freeze.Parameters.AddWithValue(claimed.RequestId);
+            freeze.Parameters.AddWithValue(Math.Max(0, claimed.Checkpoint - overlap));
+            freeze.Parameters.AddWithValue(sourceUpper);
+            freeze.Parameters.AddWithValue(pageSize);
+            freeze.Parameters.AddWithValue(claimed.AttemptId);
+            await using var reader = await freeze.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct))
+            {
+                throw new ControlException(ControlErrors.Conflict, $"请求 {claimed.RequestId} 已失去扫描资格");
+            }
+
+            start = reader.GetInt64(0);
+            upper = reader.GetInt64(1);
+            pageSize = reader.GetInt32(2);
+        }
+
+        return new ScanProgress(cursor ?? start.Value, upper, pageSize, pages, pendingEnd);
+    }
+
     /// <summary>幂等创建批次计划;已存在时校验冻结字段一致,返回批次编号。</summary>
     public async Task<Guid> EnsurePlanAsync(
         ClaimedRequest claimed,
@@ -28,8 +104,10 @@ public sealed class BatchCoordinator(ControlDatabase database)
         long inputFrom,
         long inputTo,
         string conversionVersion,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        long? checkpointBefore = null)
     {
+        checkpointBefore ??= inputFrom;
         var batchId = PlanId(claimed.RequestId, stepNo, seqNo);
         await using var conn = await database.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -38,8 +116,8 @@ public sealed class BatchCoordinator(ControlDatabase database)
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO control.batch_plan
                 (batch_id, request_id, attempt_id, step_no, seq_no, source_epoch, checkpoint_key,
-                 segment, projection, input_from, input_to, conversion_version, resource_generations)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)
+                 segment, projection, input_from, input_to, conversion_version, resource_generations, checkpoint_before)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14)
             ON CONFLICT (request_id, step_no, seq_no) DO NOTHING
             """, conn, tx))
         {
@@ -56,11 +134,13 @@ public sealed class BatchCoordinator(ControlDatabase database)
             insert.Parameters.AddWithValue(inputTo);
             insert.Parameters.AddWithValue(conversionVersion);
             insert.Parameters.AddWithValue(resourceJson);
+            insert.Parameters.AddWithValue(checkpointBefore.Value);
             await insert.ExecuteNonQueryAsync(ct);
         }
 
         await using (var read = new NpgsqlCommand("""
-            SELECT batch_id, source_epoch, checkpoint_key, input_from, input_to, conversion_version
+            SELECT batch_id, source_epoch, checkpoint_key, input_from, input_to, conversion_version,
+                   COALESCE(checkpoint_before, input_from)
             FROM control.batch_plan WHERE request_id = $1 AND step_no = $2 AND seq_no = $3
             """, conn, tx))
         {
@@ -79,7 +159,8 @@ public sealed class BatchCoordinator(ControlDatabase database)
                 || existingCheckpoint != claimed.CheckpointKey
                 || existingFrom != inputFrom
                 || existingTo != inputTo
-                || existingVersion != conversionVersion)
+                || existingVersion != conversionVersion
+                || reader.GetInt64(6) != checkpointBefore)
             {
                 throw new ControlException(ControlErrors.NeedsReconciliation,
                     $"批次计划 {batchId} 的冻结字段与本次不一致(源世代/边界/转换版本),需人工对账");
@@ -118,11 +199,13 @@ public sealed class BatchCoordinator(ControlDatabase database)
             return already;
         }
 
+        await WorkerFaults.TriggerAsync("after-read", ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
         bool alreadyCommitted;
         long plannedTo;
+        long checkpointBefore;
         await using (var begin = new NpgsqlCommand(
-                         "SELECT already_committed, input_to FROM control.begin_batch($1, $2)", conn, tx))
+                         "SELECT already_committed, input_to, checkpoint_before FROM control.begin_batch($1, $2)", conn, tx))
         {
             begin.Parameters.AddWithValue(batchId);
             begin.Parameters.AddWithValue(claimed.AttemptId);
@@ -130,6 +213,7 @@ public sealed class BatchCoordinator(ControlDatabase database)
             await reader.ReadAsync(ct);
             alreadyCommitted = reader.GetBoolean(0);
             plannedTo = reader.GetInt64(1);
+            checkpointBefore = reader.GetInt64(2);
         }
 
         if (alreadyCommitted)
@@ -158,13 +242,15 @@ public sealed class BatchCoordinator(ControlDatabase database)
             finish.Parameters.AddWithValue(counts.Updated);
             finish.Parameters.AddWithValue(counts.Unchanged);
             finish.Parameters.AddWithValue(counts.Quarantined);
-            finish.Parameters.AddWithValue((object?)sourceMax ?? DBNull.Value);
-            finish.Parameters.AddWithValue((object?)digest ?? DBNull.Value);
+            finish.Parameters.AddWithValue(NpgsqlDbType.Bigint, (object?)sourceMax ?? DBNull.Value);
+            finish.Parameters.AddWithValue(NpgsqlDbType.Text, (object?)digest ?? DBNull.Value);
             await finish.ExecuteScalarAsync(ct);
         }
 
+        await WorkerFaults.TriggerAsync("before-commit", ct);
         await tx.CommitAsync(ct);
-        return new BatchResult(batchId, false, inputTo, counts);
+        await WorkerFaults.TriggerAsync("after-commit", ct);
+        return new BatchResult(batchId, false, Math.Max(checkpointBefore, inputTo), counts);
     }
 
     private static async Task<BatchResult?> ReadCommittedAsync(
