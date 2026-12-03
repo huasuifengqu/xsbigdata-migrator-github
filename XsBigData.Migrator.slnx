@@ -1,5 +1,7 @@
 <Solution>
   <Project Path="XsBigData.Migrator.csproj" />
+  <Project Path="src/XsBigData.Migrator.Contracts/XsBigData.Migrator.Contracts.csproj" />
+  <Project Path="src/XsBigData.Migrator.Control/XsBigData.Migrator.Control.csproj" />
   <Project Path="XsBigData.Migrator.Tests/XsBigData.Migrator.Tests.csproj" />
   <Project Path="tests/XsBigData.Migrator.DbTests/XsBigData.Migrator.DbTests.csproj" />
   <Project Path="tests/XsBigData.Migrator.TestWorker/XsBigData.Migrator.TestWorker.csproj" />

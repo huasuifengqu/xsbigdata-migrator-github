@@ -16,6 +16,8 @@
     <InternalsVisibleTo Include="XsBigData.Migrator.Tests" />
     <!-- S0-04:数据库回归用例需要设置批次提交前测试钩子 -->
     <InternalsVisibleTo Include="XsBigData.Migrator.DbTests" />
+    <!-- S1-09/S1-10:新执行器复用 TypeMap 归一化与既有目录读取 -->
+    <InternalsVisibleTo Include="XsBigData.Migrator.Control" />
     <!-- 审查 N-9:禁用宿主本地时间直读(见仓库根 BannedSymbols.txt 与 .editorconfig) -->
     <PackageReference Include="Microsoft.CodeAnalysis.BannedApiAnalyzers" Version="4.14.0" PrivateAssets="all" />
   </ItemGroup>
@@ -33,6 +35,17 @@
     <Compile Remove="tests\**" />
     <Content Remove="tests\**" />
     <None Remove="tests\**" />
+    <!-- S1-01:Contracts 已抽为可锁定版本的独立包工程;src 下新增宿主/库不参与根工程编译 -->
+    <Compile Remove="Contracts\**" />
+    <Content Remove="Contracts\**" />
+    <None Remove="Contracts\**" />
+    <Compile Remove="src\**" />
+    <Content Remove="src\**" />
+    <None Remove="src\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="src\XsBigData.Migrator.Contracts\XsBigData.Migrator.Contracts.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1,0 +1,43 @@
+namespace XsBigData.Migrator.Control;
+
+/// <summary>
+/// 控制面运行参数(单一真源)。默认值面向本地/单机部署,生产按宿主分别配置。
+/// </summary>
+public sealed record ControlOptions
+{
+    public const string SectionName = "Control";
+
+    /// <summary>控制库连接串(PG;与目标数据同库,不同 schema/角色)。</summary>
+    public string ConnectionString { get; init; } = string.Empty;
+
+    /// <summary>Worker 实例标识;空 = 主机名 + 进程号。</summary>
+    public string WorkerInstanceId { get; init; } = string.Empty;
+
+    /// <summary>租约时长(PG 时钟)。</summary>
+    public TimeSpan LeaseDuration { get; init; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>续租间隔。</summary>
+    public TimeSpan HeartbeatInterval { get; init; } = TimeSpan.FromSeconds(20);
+
+    /// <summary>领取轮询间隔。</summary>
+    public TimeSpan ClaimPollInterval { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>单页行数。</summary>
+    public int BatchSize { get; init; } = 5_000;
+
+    /// <summary>增量重叠回读窗口(源键段)。</summary>
+    public long OverlapIds { get; init; } = 1_000;
+
+    /// <summary>旧库读取配额:每实例并发槽(阶段 1 固定 1)。</summary>
+    public int LegacyReadSlots { get; init; } = 1;
+
+    /// <summary>启动时自动执行迁移(仅迁移角色/开发环境);生产建议 false 并单独执行。</summary>
+    public bool MigrateOnStart { get; init; } = true;
+
+    /// <summary>老库连接串(Worker 专用只读身份)。</summary>
+    public string LegacyMySqlConnectionString { get; init; } = string.Empty;
+
+    public string ResolvedInstanceId => string.IsNullOrWhiteSpace(WorkerInstanceId)
+        ? $"{Environment.MachineName}:{Environment.ProcessId}"
+        : WorkerInstanceId;
+}
