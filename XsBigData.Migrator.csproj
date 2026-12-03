@@ -26,6 +26,11 @@
     <Compile Remove="XsBigData.Migrator.Tests\**" />
     <Content Remove="XsBigData.Migrator.Tests\**" />
     <None Remove="XsBigData.Migrator.Tests\**" />
+    <!-- S0-02:数据库集成测试工程起,根 Web 工程显式划定编译范围,
+         避免新增测试/宿主/脚本目录被默认递归包含造成重复编译 -->
+    <Compile Remove="tests\**" />
+    <Content Remove="tests\**" />
+    <None Remove="tests\**" />
   </ItemGroup>
 
   <ItemGroup>
