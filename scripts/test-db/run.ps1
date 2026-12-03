@@ -45,7 +45,7 @@ if (Test-Path $mysql) {
 }
 
 Write-Host "[test-db] 运行数据库集成测试"
-& dotnet test $tests -c $Configuration --no-build --logger "console;verbosity=normal"
+& dotnet test $tests -c $Configuration --no-build --output normal
 if ($LASTEXITCODE -ne 0) {
     throw "数据库测试失败(退出码 $LASTEXITCODE)"
 }

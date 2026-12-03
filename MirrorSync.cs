@@ -88,8 +88,21 @@ public sealed class MirrorSync(IOptions<Infrastructure.MigratorOptions> options,
 
     // ---- 坏行落库(审查 2026-09-09 技术债清单 3.3/B-5 剩余):跳过不再是"日志即终点" ----
 
-    /// <summary>一条归一化失败的坏行:定位信息 + 原因 + 原始值快照(JSON)。</summary>
-    private sealed record MirrorBadRow(string SourceTable, string? SourcePk, string FailedColumn, string Reason, string RawValues);
+    /// <summary>
+    /// 一条归一化失败的坏行:定位信息 + 原因 + 原始值快照(JSON)。
+    /// S0-04:增加源世代与问题版本,与源键一起构成稳定身份;同一坏行重扫只累加观察次数,不重复登记。
+    /// </summary>
+    private sealed record MirrorBadRow(
+        string SourceTable,
+        string? SourcePk,
+        string? FailedColumn,
+        string Reason,
+        string RawValues,
+        int SourceEpoch = 1,
+        string IssueVersion = BadRowIssueVersion);
+
+    /// <summary>归一化问题的版本号(签名变更即视为新的坏行身份,保留旧记录)。</summary>
+    private const string BadRowIssueVersion = "mirror-normalize-v1";
 
     /// <summary>坏行表 DDL 已确保标记(daemon 顺序执行/CLI 串行,进程内缓存即可)。</summary>
     private bool badRowsTableEnsured;
@@ -106,16 +119,26 @@ public sealed class MirrorSync(IOptions<Infrastructure.MigratorOptions> options,
         cmd.CommandText = """
             CREATE SCHEMA IF NOT EXISTS legacy_mirror;
             CREATE TABLE IF NOT EXISTS legacy_mirror.mirror_bad_rows (
-                id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                source_table  text NOT NULL,
-                source_pk     text,
-                failed_column text,
-                reason        text NOT NULL,
-                raw_values    jsonb,
-                batched_at    timestamp NOT NULL DEFAULT now()
+                id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                source_table     text NOT NULL,
+                source_pk        text,
+                failed_column    text,
+                reason           text NOT NULL,
+                raw_values       jsonb,
+                batched_at       timestamp NOT NULL DEFAULT now()
             );
             CREATE INDEX IF NOT EXISTS ix_mirror_bad_rows_table
                 ON legacy_mirror.mirror_bad_rows(source_table, batched_at);
+
+            -- S0-04:存量坏行表升级(保留原记录,新列可空/带默认值,历史行 bad_row_key 为空不受唯一约束)
+            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS source_epoch integer NOT NULL DEFAULT 1;
+            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS bad_row_key text;
+            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS issue_version text NOT NULL DEFAULT 'mirror-normalize-v1';
+            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS occurrence_count integer NOT NULL DEFAULT 1;
+            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS first_seen_at timestamp NOT NULL DEFAULT now();
+            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS last_seen_at timestamp NOT NULL DEFAULT now();
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_mirror_bad_rows_key
+                ON legacy_mirror.mirror_bad_rows(bad_row_key) WHERE bad_row_key IS NOT NULL;
             """;
         await cmd.ExecuteNonQueryAsync(ct);
         badRowsTableEnsured = true;
@@ -214,35 +237,64 @@ public sealed class MirrorSync(IOptions<Infrastructure.MigratorOptions> options,
             return;
         }
 
-        await using var writer = await pg.BeginBinaryImportAsync(
-            "COPY legacy_mirror.mirror_bad_rows (source_table, source_pk, failed_column, reason, raw_values) FROM STDIN (FORMAT BINARY)", ct);
-        foreach (var bad in badRows)
+        // S0-04:按稳定身份 upsert——同一坏行重扫只累加 occurrence_count/last_seen_at,
+        // 不产生重复隔离行,也不覆盖首次登记的原始值快照。
+        // 行数受 BadRowFlushThreshold 约束,分块多值 INSERT(每行 8 个参数)避免参数上限。
+        const int chunkSize = 200;
+        for (var offset = 0; offset < badRows.Count; offset += chunkSize)
         {
-            await writer.StartRowAsync(ct);
-            await writer.WriteAsync(bad.SourceTable, NpgsqlDbType.Text, ct);
-            if (bad.SourcePk is null)
+            var chunk = badRows.Skip(offset).Take(chunkSize).ToList();
+            var values = new List<string>(chunk.Count);
+            var parameters = new List<NpgsqlParameter>(chunk.Count * 8);
+            for (var i = 0; i < chunk.Count; i++)
             {
-                await writer.WriteNullAsync(ct);
-            }
-            else
-            {
-                await writer.WriteAsync(bad.SourcePk, NpgsqlDbType.Text, ct);
-            }
-
-            if (bad.FailedColumn is null)
-            {
-                await writer.WriteNullAsync(ct);
-            }
-            else
-            {
-                await writer.WriteAsync(bad.FailedColumn, NpgsqlDbType.Text, ct);
+                var bad = chunk[i];
+                var b = i * 8;
+                values.Add($"(${b + 1}, ${b + 2}, ${b + 3}, ${b + 4}, ${b + 5}::jsonb, ${b + 6}, ${b + 7}, ${b + 8})");
+                parameters.Add(new NpgsqlParameter { Value = bad.SourceTable });
+                parameters.Add(new NpgsqlParameter { Value = (object?)bad.SourcePk ?? DBNull.Value });
+                parameters.Add(new NpgsqlParameter { Value = (object?)bad.FailedColumn ?? DBNull.Value });
+                parameters.Add(new NpgsqlParameter { Value = bad.Reason });
+                parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = bad.RawValues });
+                parameters.Add(new NpgsqlParameter { Value = bad.SourceEpoch });
+                parameters.Add(new NpgsqlParameter { Value = StableBadRowKey(bad) });
+                parameters.Add(new NpgsqlParameter { Value = bad.IssueVersion });
             }
 
-            await writer.WriteAsync(bad.Reason, NpgsqlDbType.Text, ct);
-            await writer.WriteAsync(bad.RawValues, NpgsqlDbType.Jsonb, ct);
+            var cmd = tx is null ? new NpgsqlCommand(null, pg) : new NpgsqlCommand(null, pg, tx);
+            await using (cmd)
+            {
+                cmd.CommandText = $"""
+                    INSERT INTO legacy_mirror.mirror_bad_rows
+                        (source_table, source_pk, failed_column, reason, raw_values,
+                         source_epoch, bad_row_key, issue_version)
+                    VALUES {string.Join(", ", values)}
+                    ON CONFLICT (bad_row_key) WHERE bad_row_key IS NOT NULL DO UPDATE SET
+                        occurrence_count = legacy_mirror.mirror_bad_rows.occurrence_count + 1,
+                        last_seen_at = now()
+                    """;
+                cmd.Parameters.AddRange(parameters.ToArray());
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
         }
+    }
 
-        await writer.CompleteAsync(ct);
+    /// <summary>
+    /// 坏行稳定身份:源世代 + 源键 + 失败列 + 原因 + 问题版本;无源键时并入原始值摘要,
+    /// 保证同一物理行重扫得到同一键,而不同坏行不会互相吞并。
+    /// </summary>
+    private static string StableBadRowKey(MirrorBadRow bad)
+    {
+        var material = string.Join('|',
+            bad.SourceTable,
+            bad.SourceEpoch.ToString(),
+            bad.SourcePk ?? "#",
+            bad.FailedColumn ?? "#",
+            bad.Reason,
+            bad.IssueVersion,
+            bad.SourcePk is null ? bad.RawValues : string.Empty);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(material))).ToLowerInvariant();
     }
 
     /// <summary>
@@ -497,124 +549,167 @@ public sealed class MirrorSync(IOptions<Infrastructure.MigratorOptions> options,
     /// 镜像旧行可能滞后于源;需要旧行最新值的表应改用 full 全量刷。水位与数据同事务,断点续传。
     /// P-5:每批边读边流式 COPY 进 staging,再一条 INSERT...SELECT...ON CONFLICT 整批合并,不再逐行 upsert。
     /// </summary>
-    private async Task<(long Rows, long LastId)> SyncIncrementalAsync(MySqlConnection mySql, NpgsqlConnection pg, string database, LegacyTableInfo info, List<MirrorColumn> columns, CancellationToken ct)
+    private async Task<(long Rows, long LastId)> SyncIncrementalAsync(
+        MySqlConnection mySql, NpgsqlConnection pg, string database, LegacyTableInfo info, List<MirrorColumn> columns, CancellationToken ct)
     {
         var autoIndex = columns.FindIndex(c => c.SourceName == info.AutoIncColumn);
         var safeTable = Guard(info.Name);
         var stgTable = StagingTable(info.Name);
-        // 审查 MIG-04:pk 保留带引用形态用于 SQL 拼接;列排除比较必须用裸名——
-        // Guard 产出的是带双引号的 "\"id\"",与 columns 的裸名 "id" 永不相等,
-        // DO UPDATE SET 会包含主键列(当前等值赋同值无害,但属潜伏逻辑错误)
         var pkBare = info.PrimaryKey[0].ToLowerInvariant();
         var pk = Guard(pkBare);
         var selectList = string.Join(", ", columns.Select(c => MySqlIdent(c.SourceName)));
         var names = string.Join(", ", columns.Select(c => Guard(c.Name)));
-        // 审查 MIG-04:按裸名比较排除主键列(SQL 里仍以带引用的 pk 拼 ON CONFLICT 目标)
-        var updates = string.Join(", ", columns.Where(c => c.Name != pkBare).Select(c => $"{Guard(c.Name)} = EXCLUDED.{Guard(c.Name)}"));
         var types = columns.Select(c => CopyType(c.PgType)).ToArray();
         var copySql = $"COPY legacy_mirror.{stgTable} ({names}) FROM STDIN (FORMAT BINARY)";
+        var updateColumns = columns.Where(c => c.Name != pkBare).ToList();
+        var updates = string.Join(", ", updateColumns.Select(c => $"{Guard(c.Name)} = EXCLUDED.{Guard(c.Name)}"));
+        // S0-04:只有值确实变化才更新——重叠回读不得制造"虚假更新"
+        var changedWhere = updateColumns.Count == 0
+            ? string.Empty
+            : " WHERE " + string.Join(" OR ",
+                updateColumns.Select(c => $"{safeTable}.{Guard(c.Name)} IS DISTINCT FROM EXCLUDED.{Guard(c.Name)}"));
         var mergeSql = updates.Length == 0
             ? $"INSERT INTO legacy_mirror.{safeTable} ({names}) SELECT {names} FROM legacy_mirror.{stgTable} ON CONFLICT ({pk}) DO NOTHING"
-            : $"INSERT INTO legacy_mirror.{safeTable} ({names}) SELECT {names} FROM legacy_mirror.{stgTable} ON CONFLICT ({pk}) DO UPDATE SET {updates}";
+            : $"INSERT INTO legacy_mirror.{safeTable} ({names}) SELECT {names} FROM legacy_mirror.{stgTable} ON CONFLICT ({pk}) DO UPDATE SET {updates}{changedWhere}";
 
-        long total = 0;
-        // 审查 MIG-NET-10:lastId 以当前水位初始化——本轮无新数据时返回原水位,
-        // 不再把运行历史的 watermark_after 误写成 0;循环内提交后随 batchMaxId 推进
-        var lastId = await EtlStateStore.GetLastIdAsync(pg, StateKey(info.Name), ct);
-        // 审查 MIG-NET-01:本轮首块做重叠回读(块间边界由下一轮的重叠再覆盖)
-        var firstChunk = true;
+        var jobKey = StateKey(info.Name);
+        var committed = await EtlStateStore.GetLastIdAsync(pg, jobKey, ct);
+        // 本轮上界固定:运行中新增的源行留给下一轮,保证分页与重叠区间可复现
+        var (upperBound, overflowSourceKey) = await QuerySourceMaxCheckedAsync(mySql, database, info.Name, info.AutoIncColumn!, ct);
+        // 重叠回读游标独立于已提交水位:先读完 (水位−重叠, 水位],再追到本轮上界
+        var scanCursor = Math.Max(0, committed - OverlapIds);
+        long totalChanged = 0;
+
         while (true)
         {
-            var watermark = lastId;
-
-            // 审查 MIG-NET-01:窗口 = (水位−重叠, MAX(ID)],本轮首块重叠回读覆盖迟交事务,尾部天然排空
-            var sourceMax = await QuerySourceMaxAsync(mySql, database, info.Name, info.AutoIncColumn!, ct);
-            // 审查 2026-09-08 B-13:窗口计算统一走纯函数 ComputeIncrementalWindow——
-            // 原此处内联实现与该函数(及其单测)三份并存,漂移后测试仍绿
-            if (ComputeIncrementalWindow(sourceMax, watermark, firstChunk ? OverlapIds : 0) is not { } window)
-            {
-                break;
-            }
-
-            var fromId = window.FromExclusive;
-
-            await using var tx = await pg.BeginTransactionAsync(ct);
-            // staging 必须先清:COPY 只追加,上一批/上次中断的残留行会混入本次合并
-            await using (var clear = new NpgsqlCommand($"TRUNCATE legacy_mirror.{stgTable}", pg, tx))
-            {
-                await clear.ExecuteNonQueryAsync(ct);
-            }
-
-            // 审查 2026-09-08 B-5:先归一化缓冲再 COPY——单行脏值只跳过该行(带定位日志),
-            // 不再让 COPY 流中途异常整批回滚、水位永久卡死
+            var pageRows = new List<(long Id, object?[] Values)>(BatchSize);
             var badRows = new List<MirrorBadRow>();
-            long batchRows = 0;
-            long batchMaxId = watermark;
-            firstChunk = false;
+            var pageMaxId = scanCursor;
+            var scanned = 0;
+            var stopAfterPage = false;
+
             await using (var source = mySql.CreateCommand())
             {
                 source.CommandText = $"SELECT {selectList} FROM {MySqlIdent(database)}.{MySqlIdent(info.Name)} WHERE {MySqlIdent(info.AutoIncColumn!)} > @w AND {MySqlIdent(info.AutoIncColumn!)} <= @u ORDER BY {MySqlIdent(info.AutoIncColumn!)} LIMIT @n";
-                source.Parameters.AddWithValue("@w", fromId);
-                source.Parameters.AddWithValue("@u", sourceMax);
+                source.Parameters.AddWithValue("@w", scanCursor);
+                source.Parameters.AddWithValue("@u", upperBound);
                 source.Parameters.AddWithValue("@n", BatchSize);
                 source.CommandTimeout = 300;
                 await using var reader = await source.ExecuteReaderAsync(ct);
-                await using var writer = await pg.BeginBinaryImportAsync(copySql, ct);
                 while (await reader.ReadAsync(ct))
                 {
+                    scanned++;
+                    long id;
+                    try
+                    {
+                        // 自增列可能是 int/uint,统一 Convert 取宽;无法解析时不得跨过该区间
+                        id = Convert.ToInt64(reader.GetValue(autoIndex));
+                    }
+                    catch (Exception ex)
+                    {
+                        badRows.Add(new MirrorBadRow(
+                            info.Name, null, info.AutoIncColumn,
+                            "unparseable-source-key: " + TruncateReason(ex.Message),
+                            JsonSerializer.Serialize(BuildRawSnapshot(reader, columns))));
+                        stopAfterPage = true;
+                        logger.LogError("{Table} 源键无法解析({Column}),停在已提交边界 {Watermark}:{Reason}",
+                            info.Name, info.AutoIncColumn, committed, TruncateReason(ex.Message));
+                        break;
+                    }
+
+                    pageMaxId = id;
                     if (!TryNormalizeRow(reader, columns, info, info.Name, badRows, out var values))
                     {
-                        logger.LogWarning("{Table} 行(自增={AutoId})归一化失败已跳过并登记 mirror_bad_rows", info.Name, reader.GetValue(autoIndex));
+                        logger.LogWarning("{Table} 行(自增={AutoId})归一化失败已登记 mirror_bad_rows", info.Name, id);
                         continue;
                     }
 
-                    await WriteCopyRowAsync(writer, values, types, ct);
-                    batchRows++;
-                    // 自增列可能是 int/uint(非 bigint),统一 Convert 取宽,否则水位不前进会死循环
-                    var id = Convert.ToInt64(reader.GetValue(autoIndex));
-                    if (id > batchMaxId)
-                    {
-                        batchMaxId = id;
-                    }
+                    pageRows.Add((id, values));
                 }
-
-                await writer.CompleteAsync(ct);
             }
 
-            if (batchRows == 0)
+            if (scanned == 0)
             {
-                // 审查 B-5:整批皆坏行时也把水位推进到本批最大 ID——坏行不能永久卡死后续数据
-                if (batchMaxId > watermark)
-                {
-                    await EtlStateStore.UpsertRunAsync(pg, null, StateKey(info.Name), batchMaxId, TimeSpan.Zero, 0, ct);
-                    lastId = batchMaxId;
-                }
-
-                await WriteBadRowsAsync(pg, null, badRows, ct);
                 break;
             }
 
-            long affected;
-            await using (var merge = new NpgsqlCommand(mergeSql, pg, tx))
+            // 坏行与水位同事务:整页坏行也推进到本页实际扫描到的最大源键
+            var newWatermark = Math.Max(committed, pageMaxId);
+            long merged = 0;
+            await using (var tx = await pg.BeginTransactionAsync(ct))
             {
-                affected = await merge.ExecuteNonQueryAsync(ct);
+                if (pageRows.Count > 0)
+                {
+                    await using (var clear = new NpgsqlCommand($"TRUNCATE legacy_mirror.{stgTable}", pg, tx))
+                    {
+                        await clear.ExecuteNonQueryAsync(ct);
+                    }
+
+                    await using (var writer = await pg.BeginBinaryImportAsync(copySql, ct))
+                    {
+                        foreach (var (_, values) in pageRows)
+                        {
+                            await WriteCopyRowAsync(writer, values, types, ct);
+                        }
+
+                        await writer.CompleteAsync(ct);
+                    }
+
+                    await using var merge = new NpgsqlCommand(mergeSql, pg, tx);
+                    merged = await merge.ExecuteNonQueryAsync(ct);
+                }
+
+                await WriteBadRowsAsync(pg, tx, badRows, ct);
+                await EtlStateStore.UpsertRunAsync(pg, tx, jobKey, newWatermark, TimeSpan.Zero, merged, ct);
+                if (BeforeBatchCommitHook is not null)
+                {
+                    await BeforeBatchCommitHook(ct);
+                }
+
+                await tx.CommitAsync(ct);
             }
 
-            // 坏行落库与合并/水位同事务:镜像内容与坏行清单口径一致
-            await WriteBadRowsAsync(pg, tx, badRows, ct);
-            await EtlStateStore.UpsertRunAsync(pg, tx, StateKey(info.Name), batchMaxId, TimeSpan.Zero, batchRows, ct);
-            await tx.CommitAsync(ct);
-            total += affected;
-            lastId = batchMaxId;
+            totalChanged += merged;
+            logger.LogInformation(
+                "{Table} 增量页:扫描 {Scanned} 行(入库 {Merged},坏行 {Bad}),水位 {Before}→{After}",
+                info.Name, scanned, merged, badRows.Count, committed, newWatermark);
+            committed = newWatermark;
 
-            if (batchRows < BatchSize)
+            if (stopAfterPage || pageMaxId <= scanCursor)
+            {
+                break;
+            }
+
+            scanCursor = pageMaxId;
+            if (scanned < BatchSize || scanCursor >= upperBound)
             {
                 break;
             }
         }
 
-        return (total, lastId);
+        if (overflowSourceKey is not null)
+        {
+            // 源键超出 bigint 水位可表达范围:留下定位信息,停在已提交边界,绝不跨过未知区间
+            await using var tx = await pg.BeginTransactionAsync(ct);
+            await WriteBadRowsAsync(pg, tx,
+            [
+                new MirrorBadRow(
+                    info.Name,
+                    overflowSourceKey,
+                    info.AutoIncColumn,
+                    "unparseable-source-key: 源键超出 bigint 水位范围",
+                    $"{{\"max\":\"{overflowSourceKey}\"}}"),
+            ], ct);
+            await tx.CommitAsync(ct);
+            logger.LogError("{Table} 源键最大值 {Max} 超出 bigint 水位范围,停在已提交边界 {Watermark}",
+                info.Name, overflowSourceKey, committed);
+        }
+
+        return (totalChanged, committed);
     }
+
+    /// <summary>S0-04 测试钩子:批次提交前调用(生产为 null),用于验证"提交前终止"的独立断言。</summary>
+    internal Func<CancellationToken, Task>? BeforeBatchCommitHook { get; set; }
 
     /// <summary>MP4:列结构 TTL 缓存(键=库,表;单调时钟 5 分钟过期;daemon 顺序/CLI 串行,无并发)。</summary>
     private readonly ConcurrentDictionary<(string Db, string Table), (long LoadedTick, List<MirrorColumn> Columns)> columnCache = new();
@@ -661,10 +756,31 @@ public sealed class MirrorSync(IOptions<Infrastructure.MigratorOptions> options,
     /// <summary>源表当前 MAX(ID)(C-P1-1 安全窗口上界依据);自增列可能是 int/uint,统一 Convert 取宽。</summary>
     private static async Task<long> QuerySourceMaxAsync(MySqlConnection mySql, string database, string table, string idColumn, CancellationToken ct)
     {
+        var (value, overflow) = await QuerySourceMaxCheckedAsync(mySql, database, table, idColumn, ct);
+        return overflow is null
+            ? value
+            : throw new OverflowException($"源表 {database}.{table}.{idColumn} 最大值 {overflow} 超出 bigint 范围");
+    }
+
+    /// <summary>
+    /// S0-04:MAX(自增列) 的可判定版本。MySQL 对 bigint unsigned 返回 decimal/ulong,
+    /// 超出 long.MaxValue 时无法作为水位;返回溢出原值,由调用方登记坏行并停在已提交边界。
+    /// </summary>
+    private static async Task<(long Value, string? Overflow)> QuerySourceMaxCheckedAsync(
+        MySqlConnection mySql, string database, string table, string idColumn, CancellationToken ct)
+    {
         await using var cmd = mySql.CreateCommand();
         cmd.CommandText = $"SELECT COALESCE(MAX({MySqlIdent(idColumn)}), 0) FROM {MySqlIdent(database)}.{MySqlIdent(table)}";
         cmd.CommandTimeout = 120;
-        return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
+        var raw = await cmd.ExecuteScalarAsync(ct);
+        try
+        {
+            return (Convert.ToInt64(raw), null);
+        }
+        catch (OverflowException)
+        {
+            return (long.MaxValue, Convert.ToString(raw, System.Globalization.CultureInfo.InvariantCulture));
+        }
     }
 
     /// <summary>staging 中转表名(P-5):stg_ 前缀 + 已过白名单的表名;老库表名远短于 PG 63 字节标识符上限,无截断冲突。</summary>

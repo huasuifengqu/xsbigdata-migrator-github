@@ -29,4 +29,4 @@ stages:
       - step: shell
         name: dotnet test
         commands:
-          - dotnet test XsBigData.Migrator.Tests/XsBigData.Migrator.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
+          - dotnet test XsBigData.Migrator.Tests/XsBigData.Migrator.Tests.csproj -c Release --no-build --output normal
