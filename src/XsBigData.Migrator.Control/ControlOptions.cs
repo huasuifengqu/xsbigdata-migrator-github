@@ -37,6 +37,12 @@ public sealed record ControlOptions
     /// <summary>老库连接串(Worker 专用只读身份)。</summary>
     public string LegacyMySqlConnectionString { get; init; } = string.Empty;
 
+    /// <summary>传感器活表所在库(默认老库现役库)。</summary>
+    public string LegacySensorDatabase { get; init; } = "kyzhty_new";
+
+    /// <summary>传感器活表表名。</summary>
+    public string LegacySensorTable { get; init; } = "yw_c_sensordata_tbl";
+
     public string ResolvedInstanceId => string.IsNullOrWhiteSpace(WorkerInstanceId)
         ? $"{Environment.MachineName}:{Environment.ProcessId}"
         : WorkerInstanceId;

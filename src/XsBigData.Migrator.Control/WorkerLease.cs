@@ -121,10 +121,11 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
         await using var conn = await database.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
 
-        Guid requestId;
-        Guid jobId;
-        Guid revisionId;
-        DateTimeOffset? cancelRequested;
+        var found = false;
+        var requestId = Guid.Empty;
+        var jobId = Guid.Empty;
+        var revisionId = Guid.Empty;
+        DateTimeOffset? cancelRequested = null;
         await using (var pick = new NpgsqlCommand("""
             SELECT request_id, job_id, revision_id, cancel_requested_at
             FROM control.request
@@ -135,16 +136,20 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
             """, conn, tx))
         {
             await using var reader = await pick.ExecuteReaderAsync(ct);
-            if (!await reader.ReadAsync(ct))
+            found = await reader.ReadAsync(ct);
+            if (found)
             {
-                await tx.RollbackAsync(ct);
-                return null;
+                requestId = reader.GetGuid(0);
+                jobId = reader.GetGuid(1);
+                revisionId = reader.GetGuid(2);
+                cancelRequested = reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3);
             }
+        }
 
-            requestId = reader.GetGuid(0);
-            jobId = reader.GetGuid(1);
-            revisionId = reader.GetGuid(2);
-            cancelRequested = reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3);
+        if (!found)
+        {
+            await tx.RollbackAsync(ct);
+            return null;
         }
 
         if (cancelRequested is not null)
@@ -157,7 +162,7 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
             return null;
         }
 
-        JobSnapshot job;
+        JobSnapshot? job = null;
         await using (var jobRead = new NpgsqlCommand("""
             SELECT j.job_key, j.kind, j.enabled, j.interval_seconds, j.mode, j.source_table,
                    r.revision_id, r.source_epoch
@@ -167,15 +172,18 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
         {
             jobRead.Parameters.AddWithValue(jobId);
             await using var reader = await jobRead.ExecuteReaderAsync(ct);
-            if (!await reader.ReadAsync(ct))
+            if (await reader.ReadAsync(ct))
             {
-                await tx.RollbackAsync(ct);
-                throw new ControlException(ControlErrors.Unavailable, $"请求 {requestId} 的作业不存在");
+                job = new JobSnapshot(jobId, reader.GetString(0), reader.GetString(1), reader.GetBoolean(2),
+                    reader.GetInt32(3), reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5),
+                    revisionId, reader.GetInt32(7), null);
             }
+        }
 
-            job = new JobSnapshot(jobId, reader.GetString(0), reader.GetString(1), reader.GetBoolean(2),
-                reader.GetInt32(3), reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5),
-                revisionId, reader.GetInt32(7), null);
+        if (job is null)
+        {
+            await tx.RollbackAsync(ct);
+            throw new ControlException(ControlErrors.Unavailable, $"请求 {requestId} 的作业不存在");
         }
 
         var resources = new List<string>();
