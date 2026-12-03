@@ -16,4 +16,9 @@ migrator.db
 migrator.db-shm
 migrator.db-wal
 logs/
-/data/
+
+# 运行数据目录(仅忽略其内容,不忽略源码目录本身)。
+# S0-01:旧规则 `/data/` 在本机大小写不敏感文件系统上同时命中源码目录 `Data/`,
+# 导致 Data/MigratorDbContext.cs 长期游离于版本控制之外——干净检出无法编译。
+/data/*
+!/Data/MigratorDbContext.cs

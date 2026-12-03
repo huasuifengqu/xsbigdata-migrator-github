@@ -21,11 +21,12 @@ stages:
     steps:
       - step: checkout
         name: 检出代码
+      # S0-01:构建与测试显式指向解决方案/测试工程,不依赖当前目录隐式发现
       - step: shell
         name: dotnet build
         commands:
-          - dotnet build -c Release
+          - dotnet build XsBigData.Migrator.slnx -c Release
       - step: shell
         name: dotnet test
         commands:
-          - dotnet test XsBigData.Migrator.Tests -c Release --no-build --logger "console;verbosity=normal"
+          - dotnet test XsBigData.Migrator.Tests/XsBigData.Migrator.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
