@@ -178,7 +178,7 @@ public sealed class SqliteTestDatabase : IAsyncDisposable
 
     public string Path { get; }
 
-    public static async Task<SqliteTestDatabase> CreateAsync(CancellationToken ct = default)
+    public static async Task<SqliteTestDatabase> CreateAsync(CancellationToken ct = default, string? passwordHash = null)
     {
         var path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"migrator_{Guid.NewGuid():N}.db");
         var db = new SqliteTestDatabase(path);
@@ -189,7 +189,7 @@ public sealed class SqliteTestDatabase : IAsyncDisposable
         {
             Username = "operator1",
             DisplayName = "测试操作员",
-            PasswordHash = "$2a$11$abcdefghijklmnopqrstuv",
+            PasswordHash = passwordHash ?? "$2a$11$abcdefghijklmnopqrstuv",
             Role = "operator",
             CreatedAt = new DateTime(2026, 12, 1, 9, 0, 0),
         });

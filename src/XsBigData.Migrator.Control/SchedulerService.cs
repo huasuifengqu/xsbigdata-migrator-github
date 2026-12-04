@@ -18,7 +18,12 @@ public sealed class SchedulerService(ControlDatabase database)
             SELECT p.job_id, p.revision_id, p.next_due_at, j.interval_seconds, j.job_key, j.kind, j.source_table
             FROM control.schedule_pointer p
             JOIN control.job j ON j.job_id = p.job_id
-            WHERE j.enabled AND p.next_due_at <= $1
+            WHERE j.enabled AND j.selected AND p.next_due_at <= $1
+              AND NOT EXISTS (
+                  SELECT 1 FROM control.mirror_cdc_state s
+                  JOIN control.job_revision r ON r.revision_id = p.revision_id
+                  WHERE s.job_id = j.job_id AND s.policy = 'paused' AND s.source_epoch = r.source_epoch
+              )
             ORDER BY p.next_due_at
             FOR UPDATE OF p SKIP LOCKED
             LIMIT 50
@@ -34,6 +39,8 @@ public sealed class SchedulerService(ControlDatabase database)
             }
         }
 
+        var scheduled = 0;
+        var resourceRequests = new List<(Guid Id, JobSnapshot Job)>();
         foreach (var item in due)
         {
             Guid requestId;
@@ -46,6 +53,7 @@ public sealed class SchedulerService(ControlDatabase database)
                 DO UPDATE SET
                     scheduled_window_start = LEAST(control.request.scheduled_window_start, EXCLUDED.scheduled_window_start),
                     scheduled_window_end = GREATEST(control.request.scheduled_window_end, EXCLUDED.scheduled_window_end)
+                WHERE control.request.revision_id = EXCLUDED.revision_id
                 RETURNING request_id
                 """, conn, tx))
             {
@@ -54,30 +62,17 @@ public sealed class SchedulerService(ControlDatabase database)
                 insert.Parameters.AddWithValue(item.RevisionId);
                 insert.Parameters.AddWithValue(item.NextDue);
                 insert.Parameters.AddWithValue(now);
-                requestId = (Guid)(await insert.ExecuteScalarAsync(ct))!;
+                if (await insert.ExecuteScalarAsync(ct) is not Guid acceptedId)
+                {
+                    // 旧修订已受理的窗口先完成领取，新修订的指针保持到期。
+                    continue;
+                }
+
+                requestId = acceptedId;
             }
 
-            var resourceKey = ResourceKeys.ForJob(new JobSnapshot(
-                item.JobId, item.JobKey, item.Kind, true, item.Interval, "auto", item.SourceTable,
-                item.RevisionId, 1, null));
-            await using (var resource = new NpgsqlCommand("""
-                INSERT INTO control.resource (resource_key, display_name) VALUES ($1, $1)
-                ON CONFLICT (resource_key) DO NOTHING
-                """, conn, tx))
-            {
-                resource.Parameters.AddWithValue(resourceKey);
-                await resource.ExecuteNonQueryAsync(ct);
-            }
-
-            await using (var link = new NpgsqlCommand("""
-                INSERT INTO control.request_resource (request_id, resource_key, seq)
-                VALUES ($1, $2, 1) ON CONFLICT DO NOTHING
-                """, conn, tx))
-            {
-                link.Parameters.AddWithValue(requestId);
-                link.Parameters.AddWithValue(resourceKey);
-                await link.ExecuteNonQueryAsync(ct);
-            }
+            resourceRequests.Add((requestId, new JobSnapshot(item.JobId, item.JobKey, item.Kind, true,
+                item.Interval, "auto", item.SourceTable, item.RevisionId, 1, null)));
 
             await using (var pointer = new NpgsqlCommand("""
                 UPDATE control.schedule_pointer
@@ -95,10 +90,12 @@ public sealed class SchedulerService(ControlDatabase database)
                 pointer.Parameters.AddWithValue(item.Interval);
                 pointer.Parameters.AddWithValue(item.NextDue);
                 await pointer.ExecuteNonQueryAsync(ct);
+                scheduled++;
             }
         }
 
+        await RequestService.AttachResourcesAsync(conn, tx, resourceRequests, ct);
         await tx.CommitAsync(ct);
-        return due.Count;
+        return scheduled;
     }
 }

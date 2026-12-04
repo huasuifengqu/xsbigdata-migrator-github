@@ -23,8 +23,16 @@ public sealed class ControlDatabase(string connectionString)
         }
 
         var conn = new NpgsqlConnection(ConnectionString);
-        await conn.OpenAsync(ct);
-        return conn;
+        try
+        {
+            await conn.OpenAsync(ct);
+            return conn;
+        }
+        catch
+        {
+            await conn.DisposeAsync();
+            throw;
+        }
     }
 
     /// <summary>执行全部未应用迁移;返回最终版本。并发迁移由 advisory lock 串行化。</summary>

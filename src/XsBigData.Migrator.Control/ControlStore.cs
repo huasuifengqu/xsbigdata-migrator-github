@@ -13,7 +13,8 @@ public sealed record JobDefinition(
     string Mode,
     string? SourceTable,
     string? Note,
-    DateTimeOffset? NextDueAt = null);
+    DateTimeOffset? NextDueAt = null,
+    bool Selected = true);
 
 /// <summary>作业与检查点的读取/种子(S1-03/S1-04 共用)。</summary>
 public sealed class ControlStore(ControlDatabase database)
@@ -66,8 +67,8 @@ public sealed class ControlStore(ControlDatabase database)
     {
         Guid jobId;
         await using (var insert = new NpgsqlCommand("""
-            INSERT INTO control.job (job_id, job_key, kind, enabled, interval_seconds, mode, source_table, note)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO control.job (job_id, job_key, kind, enabled, interval_seconds, mode, source_table, note, selected)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             ON CONFLICT (job_key) DO NOTHING
             """, conn, tx))
         {
@@ -80,6 +81,7 @@ public sealed class ControlStore(ControlDatabase database)
             insert.Parameters.AddWithValue(def.Mode);
             insert.Parameters.AddWithValue((object?)def.SourceTable ?? DBNull.Value);
             insert.Parameters.AddWithValue((object?)def.Note ?? DBNull.Value);
+            insert.Parameters.AddWithValue(def.Selected);
             await insert.ExecuteNonQueryAsync(ct);
         }
 
@@ -162,6 +164,7 @@ public sealed class ControlStore(ControlDatabase database)
     /// <summary>作业的检查点键/数据段/投影(阶段 1:镜像一表一段;传感器活表一段)。</summary>
     public static (string Key, string Segment, string Projection) CheckpointOf(JobSnapshot job) => job.Kind switch
     {
+        "mirror" when job.SourceEpoch > 1 => ($"mirror/{job.JobId:D}/epoch/{job.SourceEpoch}/default", "default", "default"),
         "mirror" => ($"mirror/{job.SourceTable ?? job.JobKey}/default", "default", "default"),
         "sensor-pipeline" => ("$sensorReadings/live/default", "live", "default"),
         "history" => ($"{job.JobKey}/default", "history", "default"),

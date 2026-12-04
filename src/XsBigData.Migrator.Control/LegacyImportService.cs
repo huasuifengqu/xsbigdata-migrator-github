@@ -188,8 +188,8 @@ public sealed class LegacyImportService(ControlDatabase database, ControlStore s
 
         var pending = new List<object>();
         await using (var cmd = new NpgsqlCommand("""
-            SELECT request_id, job_id, status, trigger_source, caller_id, scheduled_window_start, scheduled_window_end, created_at
-            FROM control.request WHERE status IN ('queued', 'running', 'cancel-requested')
+            SELECT request_id, job_id, status, trigger_source, caller_id, scheduled_window_start, scheduled_window_end, created_at, parent_request_id, group_position
+            FROM control.request WHERE group_position IS DISTINCT FROM 0 AND status IN ('queued', 'running', 'cancel-requested')
             ORDER BY created_at
             """, conn))
         await using (var reader = await cmd.ExecuteReaderAsync(ct))
@@ -206,6 +206,8 @@ public sealed class LegacyImportService(ControlDatabase database, ControlStore s
                     windowStart = reader.IsDBNull(5) ? null : (DateTimeOffset?)reader.GetFieldValue<DateTimeOffset>(5),
                     windowEnd = reader.IsDBNull(6) ? null : (DateTimeOffset?)reader.GetFieldValue<DateTimeOffset>(6),
                     createdAt = reader.GetFieldValue<DateTimeOffset>(7),
+                    parentRequestId = reader.IsDBNull(8) ? (Guid?)null : reader.GetGuid(8),
+                    position = reader.IsDBNull(9) ? (int?)null : reader.GetInt32(9),
                 });
             }
         }
@@ -254,7 +256,7 @@ public sealed class LegacyImportService(ControlDatabase database, ControlStore s
                 """, conn, tx);
             cmd.Parameters.AddWithValue(checkpointKey);
             cmd.Parameters.AddWithValue(jobSnapshot.JobId);
-            cmd.Parameters.AddWithValue(jobSnapshot.SourceEpoch);
+            cmd.Parameters.AddWithValue(1);
             cmd.Parameters.AddWithValue(segment);
             cmd.Parameters.AddWithValue(projection);
             cmd.Parameters.AddWithValue(lastId);
@@ -336,7 +338,7 @@ public sealed class LegacyImportService(ControlDatabase database, ControlStore s
 
         if (jobKey.StartsWith("$history/", StringComparison.Ordinal))
         {
-            return (new JobDefinition(jobKey, "history", false, 60, "incremental", null, "历史数据段"),
+            return (new JobDefinition(jobKey, "history", false, 60, "incremental", null, "历史数据段", Selected: false),
                 $"{jobKey}/default", "history", "default");
         }
 

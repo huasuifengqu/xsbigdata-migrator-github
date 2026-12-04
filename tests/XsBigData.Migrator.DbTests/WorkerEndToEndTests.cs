@@ -69,6 +69,10 @@ public sealed class WorkerEndToEndTests
         Assert.Equal(6L, await SampleData.ScalarAsync(conn, "SELECT max(\"id\") FROM legacy_mirror.\"yw_test_table\""));
         Assert.Equal(6L, await SampleData.ScalarAsync(conn,
             "SELECT cursor_value FROM control.checkpoint WHERE checkpoint_key = 'mirror/yw_test_table/default'"));
+        var trace = (workerA.ReadLog() + workerB.ReadLog()).Split('\n');
+        Assert.All(view.Batches, batch => Assert.Contains(trace, line =>
+            line.Contains(accepted.RequestId.ToString("D"), StringComparison.Ordinal)
+            && line.Contains(batch.BatchId.ToString("D"), StringComparison.Ordinal)));
 
         if (point == "after-commit")
         {
@@ -162,7 +166,7 @@ public sealed class WorkerEndToEndTests
         await cmd.ExecuteNonQueryAsync();
     }
 
-    private static async Task<RequestView> WaitTerminalAsync(
+    internal static async Task<RequestView> WaitTerminalAsync(
         RequestService requests, Guid requestId, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -180,7 +184,7 @@ public sealed class WorkerEndToEndTests
         throw new TimeoutException($"请求 {requestId} 未在 {timeout} 内到达终态");
     }
 
-    private static Dictionary<string, string> WorkerEnv(
+    internal static Dictionary<string, string> WorkerEnv(
         PgTestDatabase pg, MySqlTestDatabase my, string instance, string? faultPoint, string? faultDir)
     {
         var env = new Dictionary<string, string>
@@ -206,7 +210,7 @@ public sealed class WorkerEndToEndTests
         return env;
     }
 
-    private static string LocateWorker()
+    internal static string LocateWorker()
     {
         var configured = Environment.GetEnvironmentVariable("XSBIGDATA_TEST_WORKER_HOST_DLL");
         if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))

@@ -6,6 +6,9 @@ namespace XsBigData.Migrator.Control;
 /// <summary>调用方身份与服务端授权边界(CLI/Web 共用)。</summary>
 public sealed record ActorContext(string CallerId, ActorRole Role)
 {
+    public Guid? UserId { get; init; }
+    public long? SessionVersion { get; init; }
+
     public bool IsOperator => Role == ActorRole.Operator;
 }
 
@@ -26,6 +29,12 @@ public sealed record JobSnapshot(
     Guid RevisionId,
     int SourceEpoch,
     string? Note);
+
+public sealed record RequestSummary(Guid Id, string JobKey, string Status, DateTimeOffset CreatedAt, int Revision);
+
+public sealed record RequestChildView(Guid RequestId, int Position, string JobKey, string Status, string? LastError);
+
+public sealed record RequestGroupView(Guid RequestId, string Status, IReadOnlyList<RequestChildView> Children);
 
 public sealed record ResourceRef(string Key, string DisplayName);
 
@@ -72,9 +81,15 @@ public static class ResourceKeys
     public static string ForJob(JobSnapshot job) => job.Kind switch
     {
         "mirror" => Mirror(job.SourceTable ?? job.JobKey),
-        "sensor-pipeline" or "history" => Sensor("kyzhty_new", "yw_c_sensordata_tbl"),
+        "sensor-pipeline" or "history" or "map" or "replay-quarantine" => Sensor("kyzhty_new", "yw_c_sensordata_tbl"),
         _ => $"job:{job.JobKey.ToLowerInvariant()}",
     };
 
-    public static string DisplayName(string resourceKey) => resourceKey;
+    public static IEnumerable<string> ForJobResources(JobSnapshot job) => job.Kind switch
+    {
+        "mirror-cdc" => CdcJob.Tables(job.SourceTable).Select(Mirror).Distinct(StringComparer.Ordinal),
+        "seed-catalog" => CatalogSeeder.SourceTables.Select(Mirror).Append(Sensor("kyzhty_new", "yw_c_sensordata_tbl")),
+        _ => [ForJob(job)],
+    };
+
 }

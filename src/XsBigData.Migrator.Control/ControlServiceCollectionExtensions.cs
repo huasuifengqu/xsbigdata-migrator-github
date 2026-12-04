@@ -11,6 +11,18 @@ public static class ControlServiceCollectionExtensions
 {
     public static IServiceCollection AddControlCore(this IServiceCollection services, IConfiguration config)
     {
+        var expectedUpdates = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            ["$sensorReadings"] = (int)Math.Clamp(60L * config.GetValue("Migrator:StagnationThresholdMinutes", 30), 0, int.MaxValue),
+        };
+        foreach (var job in config.GetSection("Control:Health:ExpectedUpdateSeconds").GetChildren())
+        {
+            if (int.TryParse(job.Value, out var seconds))
+            {
+                expectedUpdates[job.Key] = Math.Max(0, seconds);
+            }
+        }
+
         var options = new ControlOptions
         {
             ConnectionString = config["Control:ConnectionString"] ?? config.GetConnectionString("Default") ?? string.Empty,
@@ -22,26 +34,42 @@ public static class ControlServiceCollectionExtensions
             OverlapIds = config.GetValue("Control:OverlapIds", 1_000L),
             LegacyReadSlots = config.GetValue("Control:LegacyReadSlots", 1),
             MigrateOnStart = config.GetValue("Control:MigrateOnStart", true),
+            CdcMySqlConnectionString = config["Control:Cdc:ConnectionString"] ?? string.Empty,
+            CdcMaxTransactionRows = config.GetValue("Control:Cdc:MaxTransactionRows", 20_000),
             LegacyMySqlConnectionString = config["Control:LegacyMySqlConnectionString"]
                 ?? config.GetConnectionString("LegacyMySql")
                 ?? string.Empty,
             LegacySensorDatabase = config["Control:LegacySensorDatabase"] ?? "kyzhty_new",
             LegacySensorTable = config["Control:LegacySensorTable"] ?? "yw_c_sensordata_tbl",
+            LegacyHistoryFrontDatabase = config["Control:LegacyHistoryFrontDatabase"] ?? "kyzhty",
             PartitionApiBaseUrl = config["Control:PartitionApiBaseUrl"] ?? string.Empty,
             PartitionApiKey = config["Control:PartitionApiKey"] ?? string.Empty,
+            HealthProbeTimeoutSeconds = Math.Clamp(config.GetValue("Control:Health:ProbeTimeoutSeconds", 5), 1, 30),
+            HealthPollSeconds = Math.Clamp(config.GetValue("Control:Health:PollSeconds", 30), 10, 3600),
+            ExpectedUpdateSeconds = expectedUpdates,
         };
 
         services.AddSingleton(options);
         services.AddSingleton(new ControlDatabase(options.ConnectionString));
         services.AddSingleton<ControlStore>();
+        services.AddSingleton<ControlAccounts>();
+        services.AddSingleton<JobConfigurationService>();
         services.AddSingleton<RequestService>();
         services.AddSingleton<SchedulerService>();
         services.AddSingleton<WorkerLease>();
         services.AddSingleton<BatchCoordinator>();
         services.AddSingleton<MirrorIncrementalExecutor>();
+        services.AddSingleton<MirrorSnapshotExecutor>();
+        services.AddSingleton<MirrorCdcExecutor>();
         services.AddSingleton<SensorLiveExecutor>();
+        services.AddSingleton<SensorMapExecutor>();
+        services.AddSingleton<SensorReplayExecutor>();
+        services.AddSingleton<ImportPublicationExecutor>();
         services.AddSingleton<LegacyImportService>();
         services.AddSingleton<PartitionRequester>();
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton<JobHealthService>();
+        services.AddSingleton<JobHealthAlerts>();
         return services;
     }
 }

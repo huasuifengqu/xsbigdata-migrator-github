@@ -41,6 +41,10 @@ public sealed record ControlOptions
     public string PartitionApiKey { get; init; } = string.Empty;
 
     /// <summary>老库连接串(Worker 专用只读身份)。</summary>
+    public string CdcMySqlConnectionString { get; init; } = string.Empty;
+
+    public int CdcMaxTransactionRows { get; init; } = 20_000;
+
     public string LegacyMySqlConnectionString { get; init; } = string.Empty;
 
     /// <summary>传感器活表所在库(默认老库现役库)。</summary>
@@ -48,6 +52,15 @@ public sealed record ControlOptions
 
     /// <summary>传感器活表表名。</summary>
     public string LegacySensorTable { get; init; } = "yw_c_sensordata_tbl";
+
+    public string LegacyHistoryFrontDatabase { get; init; } = "kyzhty";
+
+    public int HealthProbeTimeoutSeconds { get; init; } = 5;
+
+    public int HealthPollSeconds { get; init; } = 30;
+
+    public IReadOnlyDictionary<string, int> ExpectedUpdateSeconds { get; init; } =
+        new Dictionary<string, int>(StringComparer.Ordinal) { ["$sensorReadings"] = 1800 };
 
     public string ResolvedInstanceId => string.IsNullOrWhiteSpace(WorkerInstanceId)
         ? $"{Environment.MachineName}:{Environment.ProcessId}"

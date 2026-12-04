@@ -1,9 +1,11 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using NpgsqlTypes;
 using Npgsql;
 using XsBigData.Contracts.Control;
+using XsBigData.Migrator.Infrastructure;
 
 namespace XsBigData.Migrator.Control;
 
@@ -11,7 +13,7 @@ namespace XsBigData.Migrator.Control;
 /// 受保护批次提交(S1-07):先持久化稳定批次计划,再在同一事务内校验所有权/租约/前置检查点,
 /// 写数据、写隔离、记批次、推进检查点;同 batch_id 重试直接读已提交结果。
 /// </summary>
-public sealed class BatchCoordinator(ControlDatabase database)
+public sealed class BatchCoordinator(ControlDatabase database, ILogger<BatchCoordinator>? logger = null)
 {
     /// <summary>稳定批次身份:请求 + 步骤 + 序号(跨尝试、跨进程重启可复用)。</summary>
     public static Guid PlanId(Guid requestId, int stepNo, int seqNo)
@@ -24,21 +26,24 @@ public sealed class BatchCoordinator(ControlDatabase database)
     public sealed record ScanProgress(long Cursor, long Upper, int PageSize, int CompletedPages, long? PendingPageEnd);
 
     public async Task<ScanProgress> GetScanProgressAsync(
-        ClaimedRequest claimed, long overlap, int pageSize, Func<Task<long>> readUpper, CancellationToken ct)
+        ClaimedRequest claimed, long overlap, int pageSize, Func<Task<long>> readUpper, CancellationToken ct, int stepNo = 1)
     {
         await using var conn = await database.OpenAsync(ct);
         await using var read = new NpgsqlCommand("""
-            SELECT r.scan_start, r.scan_upper, r.scan_page_size, p.seq_no, p.input_from, p.input_to, p.committed
+            SELECT COALESCE(h.scan_start, r.scan_start), COALESCE(h.scan_upper, r.scan_upper),
+                   COALESCE(h.scan_page_size, r.scan_page_size), p.seq_no, p.input_from, p.input_to, p.committed
             FROM control.request r
+            LEFT JOIN control.history_scan h ON h.request_id = r.request_id AND h.step_no = $2
             LEFT JOIN LATERAL (
                 SELECT p.seq_no, p.input_from, p.input_to, c.batch_id IS NOT NULL AS committed
                 FROM control.batch_plan p LEFT JOIN control.batch_commit c USING (batch_id)
-                WHERE p.request_id = r.request_id AND p.step_no = 1
+                WHERE p.request_id = r.request_id AND p.step_no = $2
                 ORDER BY p.seq_no DESC LIMIT 1
             ) p ON true
             WHERE r.request_id = $1
             """, conn);
         read.Parameters.AddWithValue(claimed.RequestId);
+        read.Parameters.AddWithValue(stepNo);
 
         long? start;
         long upper;
@@ -67,7 +72,7 @@ public sealed class BatchCoordinator(ControlDatabase database)
         if (start is null)
         {
             var sourceUpper = Math.Max(await readUpper(), pendingEnd ?? 0);
-            await using var freeze = new NpgsqlCommand("""
+            var freezeSql = stepNo == 1 ? """
                 UPDATE control.request r
                 SET scan_start = COALESCE(scan_start, $2),
                     scan_upper = COALESCE(scan_upper, $3),
@@ -76,12 +81,24 @@ public sealed class BatchCoordinator(ControlDatabase database)
                   AND EXISTS (SELECT FROM control.attempt a WHERE a.attempt_id = $5
                               AND a.request_id = r.request_id AND a.status = 'running' AND a.lease_until > now())
                 RETURNING scan_start, scan_upper, scan_page_size
-                """, conn);
+                """ : """
+                INSERT INTO control.history_scan (request_id, step_no, scan_start, scan_upper, scan_page_size)
+                SELECT r.request_id, $6, $2, $3, $4 FROM control.request r
+                WHERE r.request_id = $1 AND r.status = 'running'
+                  AND EXISTS (SELECT FROM control.attempt a WHERE a.attempt_id = $5
+                              AND a.request_id = r.request_id AND a.status = 'running' AND a.lease_until > now())
+                RETURNING scan_start, scan_upper, scan_page_size
+                """;
+            await using var freeze = new NpgsqlCommand(freezeSql, conn);
             freeze.Parameters.AddWithValue(claimed.RequestId);
             freeze.Parameters.AddWithValue(Math.Max(0, claimed.Checkpoint - overlap));
             freeze.Parameters.AddWithValue(sourceUpper);
             freeze.Parameters.AddWithValue(pageSize);
             freeze.Parameters.AddWithValue(claimed.AttemptId);
+            if (stepNo != 1)
+            {
+                freeze.Parameters.AddWithValue(stepNo);
+            }
             await using var reader = await freeze.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct))
             {
@@ -94,6 +111,22 @@ public sealed class BatchCoordinator(ControlDatabase database)
         }
 
         return new ScanProgress(cursor ?? start.Value, upper, pageSize, pages, pendingEnd);
+    }
+
+    public async Task<BatchCounts> GetRequestCountsAsync(Guid requestId, CancellationToken ct)
+    {
+        await using var conn = await database.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT COALESCE(sum(c.scanned_rows), 0)::bigint, COALESCE(sum(c.inserted_rows), 0)::bigint,
+                   COALESCE(sum(c.updated_rows), 0)::bigint, COALESCE(sum(c.unchanged_rows), 0)::bigint,
+                   COALESCE(sum(c.quarantined_rows), 0)::bigint
+            FROM control.batch_commit c JOIN control.batch_plan p USING (batch_id)
+            WHERE p.request_id = $1
+            """, conn);
+        cmd.Parameters.AddWithValue(requestId);
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        await row.ReadAsync(ct);
+        return new BatchCounts(row.GetInt64(0), row.GetInt64(1), row.GetInt64(2), row.GetInt64(3), row.GetInt64(4));
     }
 
     /// <summary>幂等创建批次计划;已存在时校验冻结字段一致,返回批次编号。</summary>
@@ -194,6 +227,19 @@ public sealed class BatchCoordinator(ControlDatabase database)
         CancellationToken ct = default)
     {
         await using var conn = await database.OpenAsync(ct);
+        return await ExecuteOnConnectionAsync(conn, batchId, claimed, inputTo, sourceMax, digest, write, ct);
+    }
+
+    internal async Task<BatchResult> ExecuteOnConnectionAsync(
+        NpgsqlConnection conn,
+        Guid batchId,
+        ClaimedRequest claimed,
+        long inputTo,
+        long? sourceMax,
+        string? digest,
+        Func<NpgsqlConnection, NpgsqlTransaction, CancellationToken, Task<BatchCounts>> write,
+        CancellationToken ct)
+    {
         if (await ReadCommittedAsync(conn, batchId, ct) is { } already)
         {
             return already;
@@ -249,6 +295,9 @@ public sealed class BatchCoordinator(ControlDatabase database)
 
         await WorkerFaults.TriggerAsync("before-commit", ct);
         await tx.CommitAsync(ct);
+        MigratorMetrics.RecordCommittedBatch(claimed.Kind, counts.Inserted, counts.Quarantined);
+        logger?.LogInformation("请求 {RequestId} 批次 {BatchId} 已提交，尝试 {AttemptId}，新增 {Inserted}，更新 {Updated}，隔离 {Quarantined}，检查点 {Checkpoint}",
+            claimed.RequestId, batchId, claimed.AttemptId, counts.Inserted, counts.Updated, counts.Quarantined, Math.Max(checkpointBefore, inputTo));
         await WorkerFaults.TriggerAsync("after-commit", ct);
         return new BatchResult(batchId, false, Math.Max(checkpointBefore, inputTo), counts);
     }

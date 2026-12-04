@@ -16,7 +16,9 @@ public sealed class LegacyImportTests
         await using var pg = await PgTestDatabase.CreateAsync();
         var db = new ControlDatabase(pg.ConnectionString);
         await db.MigrateAsync();
-        await using var sqlite = await SqliteTestDatabase.CreateAsync();
+        const string fixturePassword = "fixture-legacy-operator-123";
+        var fixtureHash = BCrypt.Net.BCrypt.HashPassword(fixturePassword, workFactor: 4);
+        await using var sqlite = await SqliteTestDatabase.CreateAsync(passwordHash: fixtureHash);
 
         await using (var conn = await pg.OpenAsync())
         {
@@ -53,7 +55,7 @@ public sealed class LegacyImportTests
             Assert.Equal("operator1", reader.GetString(0));
             Assert.Equal("测试操作员", reader.GetString(1));
             Assert.Equal("operator", reader.GetString(2));
-            Assert.Equal("$2a$11$abcdefghijklmnopqrstuv", reader.GetString(3));
+            Assert.Equal(fixtureHash, reader.GetString(3));
             Assert.Equal(new DateTimeOffset(2026, 12, 1, 1, 0, 0, TimeSpan.Zero),
                 reader.GetFieldValue<DateTimeOffset>(4));
         }
@@ -77,6 +79,16 @@ public sealed class LegacyImportTests
         Assert.Equal(1, export.Checkpoints);
         Assert.DoesNotContain("$2a$", export.Json);
         Assert.DoesNotContain("PasswordHash", export.Json);
+
+        var accounts = new ControlAccounts(db);
+        Assert.False(await accounts.NeedsSetupAsync(default));
+        var signedIn = await accounts.SignInAsync("operator1", fixturePassword, default);
+        Assert.NotNull(signedIn);
+        Assert.Equal("operator", signedIn.Role);
+        await using var lockUser = new NpgsqlCommand("UPDATE control.app_user SET lockout_until = now() + interval '1 minute'", check);
+        await lockUser.ExecuteNonQueryAsync();
+        Assert.False(await accounts.IsCurrentAsync(signedIn.Id, signedIn.Role, signedIn.SessionVersion, default));
+        Assert.Null(await accounts.SignInAsync("operator1", fixturePassword, default));
     }
 
     private static async Task<long> ScalarAsync(NpgsqlConnection conn, string sql)

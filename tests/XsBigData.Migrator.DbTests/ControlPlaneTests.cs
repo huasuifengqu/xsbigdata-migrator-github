@@ -44,8 +44,8 @@ public sealed class ControlPlaneTests
             await using var cmd = new NpgsqlCommand("SELECT count(*), max(version) FROM control.schema_migration", conn);
             await using var reader = await cmd.ExecuteReaderAsync();
             await reader.ReadAsync();
-            Assert.Equal(4, reader.GetInt32(0));
-            Assert.Equal(4, reader.GetInt32(1));
+            Assert.Equal(11, reader.GetInt32(0));
+            Assert.Equal(11, reader.GetInt32(1));
         }
     }
 
@@ -65,7 +65,7 @@ public sealed class ControlPlaneTests
             await using var update = new NpgsqlCommand("UPDATE control.schema_migration SET checksum = $1 WHERE version = 1", conn);
             update.Parameters.AddWithValue(oldChecksum);
             await update.ExecuteNonQueryAsync();
-            Assert.Equal(4, await db.MigrateAsync());
+            Assert.Equal(11, await db.MigrateAsync());
 
             update.Parameters[0].Value = new string('0', oldChecksum.Length);
             await update.ExecuteNonQueryAsync();
@@ -239,6 +239,89 @@ public sealed class ControlPlaneTests
             Assert.True(await worker.FinishAsync(claimed, AttemptStatus.Succeeded, null));
             var finished = await requests.GetAsync(accepted.RequestId);
             Assert.Equal("succeeded", finished!.Status);
+        }
+    }
+
+    [Fact]
+    public async Task WebInitialization_IsConcurrent_AndRoleRestorationDoesNotRestoreAnOldSession()
+    {
+        var (pg, db) = await MigratedAsync();
+        await using (pg)
+        {
+            var accounts = new ControlAccounts(db);
+            Assert.True(await accounts.NeedsSetupAsync(default));
+            const string password = "fixture-login-123";
+            async Task<bool> InitializeAsync(string name)
+            {
+                try
+                {
+                    await accounts.InitializeAsync(name, name, password, default);
+                    return true;
+                }
+                catch (ControlException ex) when (ex.Code == ControlErrors.Conflict)
+                {
+                    return false;
+                }
+            }
+
+            var initialized = await Task.WhenAll(InitializeAsync("operator-a"), InitializeAsync("operator-b"));
+            Assert.Single(initialized, static success => success);
+            var name = initialized[0] ? "operator-a" : "operator-b";
+            var user = Assert.IsType<ControlAccount>(await accounts.SignInAsync(name, password, default));
+            Assert.True(await accounts.IsCurrentAsync(user.Id, user.Role, user.SessionVersion, default));
+
+            await using var conn = await pg.OpenAsync();
+            await using var revoke = new NpgsqlCommand("UPDATE control.app_user SET role = 'viewer'", conn);
+            await revoke.ExecuteNonQueryAsync();
+            Assert.False(await accounts.NeedsSetupAsync(default));
+            Assert.False(await accounts.IsCurrentAsync(user.Id, user.Role, user.SessionVersion, default));
+            revoke.CommandText = "UPDATE control.app_user SET role = 'operator'";
+            await revoke.ExecuteNonQueryAsync();
+            Assert.False(await accounts.IsCurrentAsync(user.Id, user.Role, user.SessionVersion, default));
+        }
+    }
+
+    [Fact]
+    public async Task WebEdit_FreezesAcceptedRevision_AndUsesFreshCheckpointAfterSourceChange()
+    {
+        var (pg, db) = await MigratedAsync();
+        await using (pg)
+        {
+            await SeedJobAsync(db, "mirror/t");
+            await SeedJobAsync(db, "mirror/other", "other");
+            var store = new ControlStore(db);
+            var requests = new RequestService(db, store);
+            var jobs = new JobConfigurationService(db, store);
+            var actor = new ActorContext("web-test", ActorRole.Operator);
+            var input = new SubmitRequest("mirror/t", "original");
+            var original = await requests.SubmitAsync(actor, input, TriggerSource.Web);
+            var job = (await jobs.ListAsync()).Single(j => j.JobKey == "mirror/t");
+            var edit = new JobSettings(job.Revision, false, 30, "incremental", "replacement", null);
+            await jobs.SaveAsync(actor, job.JobId, edit);
+
+            var retry = await requests.SubmitAsync(actor, input, TriggerSource.Web);
+            Assert.Equal(original.RequestId, retry.RequestId);
+            var conflict = await Assert.ThrowsAsync<ControlException>(
+                () => requests.SubmitAsync(actor, input with { JobKey = "mirror/other" }, TriggerSource.Web));
+            Assert.Equal(ControlErrors.Conflict, conflict.Code);
+            var stale = await Assert.ThrowsAsync<ControlException>(() => jobs.SaveAsync(actor, job.JobId, edit));
+            Assert.Equal(ControlErrors.Conflict, stale.Code);
+            Assert.Equal(new RequestRevision(1, 1, "incremental", "t"),
+                await jobs.GetRequestRevisionAsync(original.RequestId));
+
+            var worker = new WorkerLease(db, store, Options(pg.ConnectionString));
+            var claim = Assert.IsType<ClaimedRequest>(await worker.ClaimAsync());
+            Assert.Equal("t", claim.SourceTable);
+            Assert.Equal(1, claim.SourceEpoch);
+            Assert.True(await worker.FinishAsync(claim, AttemptStatus.Succeeded, null));
+
+            await jobs.SaveAsync(actor, job.JobId, edit with { Revision = job.Revision + 1, Enabled = true });
+            await requests.SubmitAsync(actor, input with { IdempotencyKey = "replacement" }, TriggerSource.Web);
+            var changed = Assert.IsType<ClaimedRequest>(await worker.ClaimAsync());
+            Assert.Equal("replacement", changed.SourceTable);
+            Assert.Equal(2, changed.SourceEpoch);
+            Assert.NotEqual(claim.CheckpointKey, changed.CheckpointKey);
+            Assert.Equal(0, changed.Checkpoint);
         }
     }
 

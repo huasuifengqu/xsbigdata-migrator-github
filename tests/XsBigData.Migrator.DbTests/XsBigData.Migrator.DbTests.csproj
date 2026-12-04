@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <EmbeddedResource Include="Sql/*.sql" />
   </ItemGroup>
 
   <ItemGroup>
@@ -27,6 +28,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\XsBigData.Migrator.csproj" />
+    <ProjectReference Include="..\..\src\XsBigData.Migrator.Cli\XsBigData.Migrator.Cli.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\src\XsBigData.Migrator.Worker\XsBigData.Migrator.Worker.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\src\XsBigData.Migrator.Web\XsBigData.Migrator.Web.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\..\src\XsBigData.Migrator.Control\XsBigData.Migrator.Control.csproj" />
     <ProjectReference Include="..\..\src\XsBigData.Migrator.Contracts\XsBigData.Migrator.Contracts.csproj" />
   </ItemGroup>

@@ -20,7 +20,7 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
             VALUES ($1, $2, now())
             ON CONFLICT (instance_id) DO UPDATE SET heartbeat_at = now(), kind = EXCLUDED.kind
             """, conn);
-        cmd.Parameters.AddWithValue(InstanceId);
+        cmd.Parameters.AddWithValue(kind == "relay" ? $"relay:{InstanceId}" : InstanceId);
         cmd.Parameters.AddWithValue(kind);
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -128,10 +128,15 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
         DateTimeOffset? cancelRequested = null;
         await using (var pick = new NpgsqlCommand("""
             SELECT request_id, job_id, revision_id, cancel_requested_at
-            FROM control.request
+            FROM control.request r
             WHERE status = 'queued' AND (next_eligible_at IS NULL OR next_eligible_at <= now())
+              AND (r.group_position IS NULL OR r.group_position = 1 OR (
+                   r.group_position > 1 AND EXISTS (
+                       SELECT 1 FROM control.request p WHERE p.parent_request_id = r.parent_request_id
+                         AND p.group_position = r.group_position - 1 AND p.status = 'succeeded'
+                   )))
             ORDER BY priority DESC, created_at, request_id
-            FOR UPDATE SKIP LOCKED
+            FOR UPDATE OF r SKIP LOCKED
             LIMIT 1
             """, conn, tx))
         {
@@ -164,19 +169,19 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
 
         JobSnapshot? job = null;
         await using (var jobRead = new NpgsqlCommand("""
-            SELECT j.job_key, j.kind, j.enabled, j.interval_seconds, j.mode, j.source_table,
-                   r.revision_id, r.source_epoch
-            FROM control.job j JOIN control.job_revision r ON r.revision_id = j.active_revision_id
-            WHERE j.job_id = $1
+            SELECT j.job_key, j.kind, r.enabled, r.interval_seconds, r.mode, r.source_table, r.source_epoch
+            FROM control.job j JOIN control.job_revision r ON r.job_id = j.job_id
+            WHERE j.job_id = $1 AND r.revision_id = $2
             """, conn, tx))
         {
             jobRead.Parameters.AddWithValue(jobId);
+            jobRead.Parameters.AddWithValue(revisionId);
             await using var reader = await jobRead.ExecuteReaderAsync(ct);
             if (await reader.ReadAsync(ct))
             {
                 job = new JobSnapshot(jobId, reader.GetString(0), reader.GetString(1), reader.GetBoolean(2),
                     reader.GetInt32(3), reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5),
-                    revisionId, reader.GetInt32(7), null);
+                    revisionId, reader.GetInt32(6), null);
             }
         }
 
@@ -295,9 +300,12 @@ public sealed class WorkerLease(ControlDatabase database, ControlStore store, Co
         }
 
         await tx.CommitAsync(ct);
+        var mode = parameters.TryGetProperty("mode", out var overrideMode) && overrideMode.ValueKind == JsonValueKind.String
+            ? overrideMode.GetString() ?? job.Mode
+            : job.Mode;
         return new ClaimedRequest(
             requestId, attemptId, attemptNo, job.JobKey, job.Kind, job.SourceTable, job.SourceEpoch,
-            job.Mode, callerId, parameters, generations,
+            mode, callerId, parameters, generations,
             checkpointInfo.Key, checkpointInfo.Segment, checkpointInfo.Projection, checkpoint, leaseUntil);
     }
 

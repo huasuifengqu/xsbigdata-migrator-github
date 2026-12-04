@@ -6,6 +6,7 @@ using MySqlConnector;
 using Npgsql;
 using NpgsqlTypes;
 using XsBigData.Contracts.Control;
+using XsBigData.Migrator.Control.Executors.Cdc;
 
 namespace XsBigData.Migrator.Control.Executors;
 
@@ -59,14 +60,22 @@ public sealed class MirrorIncrementalExecutor(
         var columns = await MirrorSync.LoadColumnsAsync(mySql, databaseName, table, ct);
         await using (var pg = await database.OpenAsync(ct))
         {
+            await CdcStore.RejectOrdinaryWriterAsync(pg, table, ct);
             await MirrorSync.EnsureTableAsync(pg, table, columns, info, ct);
-            await EnsureBadRowsAsync(pg, ct);
         }
 
         var scan = await coordinator.GetScanProgressAsync(claimed, options.OverlapIds, options.BatchSize,
-            async () => await QueryUpperBoundAsync(mySql, databaseName, table, info.AutoIncColumn!, ct)
-                ?? throw new ControlException(ControlErrors.NeedsReconciliation,
-                    $"{table} 自增键最大值超出 bigint 水位范围,停在已提交检查点"), ct);
+            async () =>
+            {
+                var (value, overflow) = await MirrorSync.QuerySourceMaxCheckedAsync(mySql, databaseName, table, info.AutoIncColumn!, ct);
+                if (overflow is not null)
+                {
+                    throw new ControlException(ControlErrors.NeedsReconciliation,
+                        $"{databaseName}.{table}.{info.AutoIncColumn} 的源键 {overflow} 超出 bigint 水位范围，保留已提交检查点");
+                }
+
+                return value;
+            }, ct);
         var upperBound = scan.Upper;
         var pendingPageEnd = scan.PendingPageEnd;
 
@@ -285,26 +294,6 @@ public sealed class MirrorIncrementalExecutor(
         return name;
     }
 
-    private async Task EnsureBadRowsAsync(NpgsqlConnection pg, CancellationToken ct)
-    {
-        await using var cmd = new NpgsqlCommand("""
-            CREATE SCHEMA IF NOT EXISTS legacy_mirror;
-            CREATE TABLE IF NOT EXISTS legacy_mirror.mirror_bad_rows (
-                id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                source_table text NOT NULL, source_pk text, failed_column text,
-                reason text NOT NULL, raw_values jsonb, batched_at timestamp NOT NULL DEFAULT now());
-            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS source_epoch integer NOT NULL DEFAULT 1;
-            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS bad_row_key text;
-            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS issue_version text NOT NULL DEFAULT 'mirror-normalize-v1';
-            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS occurrence_count integer NOT NULL DEFAULT 1;
-            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS first_seen_at timestamp NOT NULL DEFAULT now();
-            ALTER TABLE legacy_mirror.mirror_bad_rows ADD COLUMN IF NOT EXISTS last_seen_at timestamp NOT NULL DEFAULT now();
-            CREATE UNIQUE INDEX IF NOT EXISTS ux_mirror_bad_rows_key
-                ON legacy_mirror.mirror_bad_rows(bad_row_key) WHERE bad_row_key IS NOT NULL;
-            """, pg);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
-
     private static async Task WriteBadRowsAsync(
         NpgsqlConnection conn, NpgsqlTransaction tx, string table, List<BadRow> rows, CancellationToken ct)
     {
@@ -328,22 +317,6 @@ public sealed class MirrorIncrementalExecutor(
             cmd.Parameters.AddWithValue(key);
             cmd.Parameters.AddWithValue(BadRowIssueVersion);
             await cmd.ExecuteNonQueryAsync(ct);
-        }
-    }
-
-    private static async Task<long?> QueryUpperBoundAsync(
-        MySqlConnection mySql, string database, string table, string idColumn, CancellationToken ct)
-    {
-        await using var cmd = mySql.CreateCommand();
-        cmd.CommandText = $"SELECT COALESCE(MAX({MirrorSync.MySqlIdent(idColumn)}), 0) FROM {MirrorSync.MySqlIdent(database)}.{MirrorSync.MySqlIdent(table)}";
-        cmd.CommandTimeout = 120;
-        try
-        {
-            return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
-        }
-        catch (OverflowException)
-        {
-            return null;
         }
     }
 
