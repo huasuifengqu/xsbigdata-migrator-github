@@ -1,0 +1,104 @@
+@page "/operations/health"
+@attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inject JobHealthService HealthService
+
+<h1>作业健康</h1>
+@if (!report.DatabaseReady)
+{
+    <p role="status">控制库未就绪。</p>
+}
+else
+{
+    <p>观测时间 @ConsoleText.Time(report.ObservedAt)</p>
+    <ul>
+        @foreach (var worker in report.Workers)
+        {
+            <li>@(worker.Kind == "relay" ? "Relay" : "ETL Worker") · @WorkerStatus(worker.Status) · 最近心跳 @ConsoleText.Time(worker.LastHeartbeatAt)</li>
+        }
+    </ul>
+
+    @if (report.Jobs.Count == 0)
+    {
+        <p>尚未配置作业。</p>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th scope="col">作业</th><th scope="col">状态</th><th scope="col">最近尝试</th>
+                    <th scope="col">最近成功</th><th scope="col">最近实质变化</th><th scope="col">源位置</th>
+                    <th scope="col">目标检查点</th><th scope="col">最老排队</th></tr></thead>
+                <tbody>
+                    @foreach (var job in report.Jobs)
+                    {
+                        <tr>
+                            <th scope="row"><a href="@($"/jobs/{Uri.EscapeDataString(job.JobKey)}/history")">@job.JobKey</a></th>
+                            <td>
+                                @State(job.State)
+                                @if (job.Issue is { } issue)
+                                {
+                                    <small>@JobHealthAlerts.IssueText(issue)</small>
+                                }
+                            </td>
+                            <td>
+                                @ConsoleText.Time(job.LastAttemptAt)
+                                @if (job.LastAttemptStatus is { } attempt)
+                                {
+                                    <small>@ConsoleText.Status(attempt)</small>
+                                }
+                                @if (job.LastRequestId is { } request)
+                                {
+                                    <a href="@($"/requests/{request:D}")">请求详情</a>
+                                }
+                                @if (job.LastError is { Length: > 0 } error)
+                                {
+                                    <small>@ConsoleText.Error(error, Http.User.IsInRole("operator"))</small>
+                                }
+                            </td>
+                            <td>@ConsoleText.Time(job.LastSuccessAt)</td>
+                            <td>@ConsoleText.Time(job.LastChangedAt)</td>
+                            <td>@(job.SourcePosition ?? "—")</td>
+                            <td>
+                                @(job.Checkpoint ?? "—")
+                                @if (job.Backlog is > 0)
+                                {
+                                    <small>落后 @job.Backlog @(job.BacklogUnit == "bytes" ? "字节" : "源键单位")</small>
+                                }
+                            </td>
+                            <td>@ConsoleText.Time(job.OldestQueuedAt)</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+}
+
+@code {
+    [CascadingParameter] public HttpContext Http { get; set; } = default!;
+    private JobHealthReport report = new(false, default, [], []);
+
+    protected override async Task OnInitializedAsync() =>
+        report = await HealthService.ProbeAsync(includeJobs: true, Http.RequestAborted);
+
+    private static string WorkerStatus(string status) => status switch
+    {
+        "healthy" => "在线",
+        "stale" => "心跳超时",
+        _ => "尚未上报",
+    };
+
+    private static string State(string value) => value switch
+    {
+        "disabled" => "停用",
+        "never-run" => "未首跑",
+        "healthy" => "同步正常",
+        "idle" => "空跑或无变化",
+        "retrying" => "等待重试",
+        "lagging" => "源数据积压",
+        "overdue" => "同步超期",
+        "source-stale" => "源数据停更",
+        "paused" => "已暂停",
+        _ => ConsoleText.Status(value),
+    };
+}

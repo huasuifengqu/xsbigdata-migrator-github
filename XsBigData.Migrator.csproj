@@ -57,9 +57,9 @@
     <PackageReference Include="Npgsql" Version="10.0.3" />
     <!-- 审查 N-28:最小 OTel 指标集——Hosting 装配 + Runtime 运行时计数 + OTLP 外发
          (外发仅在配置 Migrator:OtlpEndpoint 后激活,默认零网络行为) -->
-    <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.12.0" />
-    <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.12.0" />
-    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.12.0" />
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.15.3" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.15.1" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.15.3" />
   </ItemGroup>
 
 </Project>

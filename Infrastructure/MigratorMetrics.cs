@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
 
 namespace XsBigData.Migrator.Infrastructure;
 
@@ -58,4 +60,72 @@ public static class MigratorMetrics
 
     /// <summary>回写作业连败计数(成功传 0 清零;由 EtlStateStore 落账处调用)。</summary>
     public static void SetConsecutiveFailures(string jobKey, int count) => ConsecutiveFailures[jobKey] = count;
+
+    private static readonly Counter<long> Batches = Meter.CreateCounter<long>("xsbigdata.migrator.batch.commits", "{batch}");
+    private static readonly Counter<long> RelayHeartbeat = Meter.CreateCounter<long>("xsbigdata.migrator.relay.heartbeat", "{heartbeat}");
+    private static readonly Counter<long> Attempts = Meter.CreateCounter<long>("xsbigdata.migrator.job.attempts", "{attempt}");
+
+    private sealed record HealthMeasurements(Measurement<int>[] Jobs, Measurement<double>[] QueueAge);
+    private static HealthMeasurements healthMeasurements = new([], []);
+
+    private static readonly ObservableGauge<int> HealthJobs = Meter.CreateObservableGauge(
+        "xsbigdata.migrator.health.jobs", () => Volatile.Read(ref healthMeasurements).Jobs, "{job}");
+    private static readonly ObservableGauge<double> QueueAge = Meter.CreateObservableGauge(
+        "xsbigdata.migrator.queue.oldest.age", () => Volatile.Read(ref healthMeasurements).QueueAge, "s");
+
+    public static void RecordCommittedBatch(string kind, long inserted, long quarantined)
+    {
+        var tag = Kind(kind);
+        Batches.Add(1, tag);
+        if (inserted > 0)
+        {
+            ImportedRows.Add(inserted, tag);
+        }
+        if (quarantined > 0)
+        {
+            QuarantinedRows.Add(quarantined, tag);
+        }
+    }
+
+    public static void RecordAttempt(string kind, string status, double seconds)
+    {
+        var statusTag = new KeyValuePair<string, object?>("job.status",
+            status is "succeeded" or "failed" or "interrupted" or "canceled" ? status : "other");
+        Attempts.Add(1, Kind(kind), statusTag);
+        JobDuration.Record(seconds, Kind(kind), statusTag);
+    }
+
+    public static void RecordRelayHeartbeat() => RelayHeartbeat.Add(1);
+
+    public static void RecordHealthSnapshot(IEnumerable<(string Kind, string State, double? QueueAgeSeconds)> jobs)
+    {
+        var groups = jobs.GroupBy(row => Kind(row.Kind)).ToArray();
+        var counts = groups.SelectMany(kind => kind.GroupBy(row => BoundedState(row.State))
+            .Select(state => new Measurement<int>(state.Count(), kind.Key, new("health.state", state.Key)))).ToArray();
+        var queue = groups.Select(kind => new Measurement<double>(kind.Max(row => row.QueueAgeSeconds ?? 0), kind.Key)).ToArray();
+        Volatile.Write(ref healthMeasurements, new(counts, queue));
+    }
+
+    public static void AddControlMetrics(IServiceCollection services, IConfiguration config, string service)
+    {
+        var endpoint = config["Control:OtlpEndpoint"] ?? config["Migrator:OtlpEndpoint"];
+        services.AddOpenTelemetry()
+            .ConfigureResource(resource => resource.AddService(service))
+            .WithMetrics(metrics =>
+            {
+                metrics.AddMeter(MeterName);
+                if (!string.IsNullOrWhiteSpace(endpoint))
+                {
+                    metrics.AddOtlpExporter(options => options.Endpoint = new Uri(endpoint));
+                }
+            });
+    }
+
+    private static KeyValuePair<string, object?> Kind(string kind) => new("job.kind",
+        kind is "mirror" or "mirror-cdc" or "sensor-pipeline" or "history" or "map" or "seed-catalog" or "census" or "replay-quarantine"
+            ? kind : "other");
+
+    private static string BoundedState(string state) =>
+        state is "disabled" or "paused" or "never-run" or "healthy" or "idle" or "running" or "queued" or "retrying"
+            or "canceled" or "cancel-requested" or "failed" or "lagging" or "overdue" or "source-stale" ? state : "other";
 }

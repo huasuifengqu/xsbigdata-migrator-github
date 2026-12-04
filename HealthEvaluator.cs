@@ -33,6 +33,14 @@ public abstract record HealthVerdict
     public sealed record SetLagSince(DateTime? Since) : HealthVerdict;
 }
 
+public sealed record JobHealthInput(
+    bool Disabled, bool Scheduled, bool Paused, DateTimeOffset ActivatedAt, int IntervalSeconds,
+    DateTimeOffset? FirstDueAt, DateTimeOffset? LastSuccessAt, DateTimeOffset? FirstSuccessAt,
+    DateTimeOffset? LastChangeAt, bool LastSuccessChanged, string? LastOutcome,
+    string? LastFinishedStatus, string? Activity, long? Backlog, int ExpectedUpdateSeconds, DateTimeOffset Now);
+
+public sealed record JobHealthAssessment(string State, string? Issue = null);
+
 /// <summary>
 /// M-3:传感器活表同步的健康判定纯函数——同样的输入永远产出同样的动作序列,
 /// 不碰数据库、不取当前时间。阈值逻辑(停滞/落后/时钟异常)是运维可靠性核心,抽出来才可单测。
@@ -42,6 +50,46 @@ public static class HealthEvaluator
 {
     /// <summary>时钟异常阈值:数据时间超过 now + 1 天视为时钟漂移(TODO 2.3)。</summary>
     public static readonly TimeSpan ClockDriftThreshold = TimeSpan.FromDays(1);
+
+    public static JobHealthAssessment Evaluate(JobHealthInput input)
+    {
+        if (input.Disabled)
+        {
+            return new("disabled");
+        }
+
+        if (input.Paused)
+        {
+            return new("paused", "paused");
+        }
+
+        var firstDue = input.FirstDueAt ?? input.ActivatedAt.AddSeconds(input.IntervalSeconds);
+        var due = input.LastSuccessAt is { } success && success >= input.ActivatedAt
+            ? success.AddSeconds(input.IntervalSeconds) : firstDue;
+        var overdue = input.Scheduled && (input.Now - due).TotalSeconds >= Math.Max(15L, 2L * input.IntervalSeconds);
+        var active = input.Activity is "running" or "retrying" or "cancel-requested";
+        var caughtUp = input.Backlog is null or <= 0;
+        var reference = input.LastChangeAt ?? input.FirstSuccessAt;
+        var stale = input.Scheduled && input.ExpectedUpdateSeconds > 0 && reference is { } observed
+            && (input.Now - observed).TotalSeconds >= input.ExpectedUpdateSeconds;
+        var issue = input.LastOutcome == "failed" ? "failed"
+            : !caughtUp && (overdue || (!active && input.LastFinishedStatus == "succeeded")) ? "lagging"
+            : overdue ? "overdue"
+            : stale ? "source-stale"
+            : null;
+
+        if (input.Activity is { } activity)
+        {
+            return new(activity == "queued" && issue is not null ? issue : activity, issue);
+        }
+
+        if (input.LastFinishedStatus == "canceled")
+        {
+            return new("canceled", issue);
+        }
+
+        return new(issue ?? (input.LastSuccessAt is null ? "never-run" : input.LastSuccessChanged ? "healthy" : "idle"), issue);
+    }
 
     public static IReadOnlyList<HealthVerdict> Evaluate(HealthEvaluationInput input)
     {
