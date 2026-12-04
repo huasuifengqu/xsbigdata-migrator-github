@@ -8,14 +8,16 @@
     <!-- 跨仓契约包:程序集/包名保持 XsBigData.Contracts,主系统以锁定版本引用 -->
     <AssemblyName>XsBigData.Contracts</AssemblyName>
     <PackageId>XsBigData.Contracts</PackageId>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <IsPackable>true</IsPackable>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
     <Description>XsBigData 迁移器与主系统共享的 SQL 模板、枚举、设备键与控制面命令契约</Description>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- 现有共享契约(SQL/枚举/分区命名/告警约定)保持单一源码位置 -->
     <Compile Include="..\..\Contracts\**\*.cs" LinkBase="Legacy" />
+    <None Include="..\..\Contracts\README.md" Pack="true" PackagePath="" />
   </ItemGroup>
 
 </Project>

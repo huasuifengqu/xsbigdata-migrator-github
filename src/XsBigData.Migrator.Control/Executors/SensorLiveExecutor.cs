@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using MySqlConnector;
 using Npgsql;
@@ -15,6 +16,7 @@ namespace XsBigData.Migrator.Control.Executors;
 /// </summary>
 public sealed class SensorLiveExecutor(
     ControlDatabase database,
+    ControlStore control,
     ControlOptions options,
     BatchCoordinator coordinator,
     WorkerLease lease,
@@ -24,6 +26,63 @@ public sealed class SensorLiveExecutor(
     private static readonly Regex NumericPattern = new(SensorValue.PgRegex, RegexOptions.Compiled);
 
     public async Task<ExecutorOutcome> ExecuteAsync(ClaimedRequest claimed, CancellationToken ct = default)
+    {
+        await using var mySql = await OpenSourceAsync(options, ct);
+        return await ExecuteSegmentAsync(mySql, claimed, options.LegacySensorDatabase, options.LegacySensorTable,
+            stepNo: 1, options.OverlapIds, limit: null, ct);
+    }
+
+    public async Task<ExecutorOutcome> ExecuteHistoryAsync(ClaimedRequest claimed, CancellationToken ct)
+    {
+        long? limit = null;
+        if (claimed.Parameters.TryGetProperty("limit", out var raw))
+        {
+            if (raw.ValueKind != JsonValueKind.Number || !raw.TryGetInt64(out var value) || value < 0)
+            {
+                throw new ControlException(ControlErrors.Invalid, "历史导入额度需要非负整数");
+            }
+
+            limit = value;
+        }
+
+        var total = await coordinator.GetRequestCountsAsync(claimed.RequestId, ct);
+        if (limit <= total.Inserted + total.Quarantined)
+        {
+            return ExecutorOutcome.Succeeded(total);
+        }
+
+        var front = SensorReadingPipeline.Front;
+        var archive = SensorReadingPipeline.Archive;
+        var segments = new[]
+        {
+            (Source: options.LegacyHistoryFrontDatabase, front.Table, front.StateKey, Name: "front", Step: 2),
+            (Source: options.LegacySensorDatabase, archive.Table, archive.StateKey, Name: "copy2", Step: 3),
+        };
+        await using var mySql = await OpenSourceAsync(options, ct);
+        await using var pg = await database.OpenAsync(ct);
+        foreach (var segment in segments)
+        {
+            if (claimed.JobKey.StartsWith("$history/", StringComparison.Ordinal) && claimed.JobKey != segment.StateKey)
+            {
+                continue;
+            }
+
+            var key = segment.StateKey + "/default";
+            var cursor = await control.GetCheckpointAsync(key, pg, ct);
+            var context = claimed with { CheckpointKey = key, Segment = segment.Name, Checkpoint = cursor };
+            var outcome = await ExecuteSegmentAsync(mySql, context, segment.Source, segment.Table, segment.Step,
+                overlap: 0, limit - total.Inserted - total.Quarantined, ct);
+            total = total.Add(outcome.Counts);
+            if (outcome.Status == AttemptStatus.Canceled || limit <= total.Inserted + total.Quarantined)
+            {
+                return outcome with { Counts = total };
+            }
+        }
+
+        return ExecutorOutcome.Succeeded(total);
+    }
+
+    internal static async Task<MySqlConnection> OpenSourceAsync(ControlOptions options, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(options.LegacyMySqlConnectionString))
         {
@@ -36,14 +95,25 @@ public sealed class SensorLiveExecutor(
             ConvertZeroDateTime = true,
             CharacterSet = "utf8mb4",
         };
-        await using var mySql = new MySqlConnection(source.ConnectionString);
-        await mySql.OpenAsync(ct);
+        var mySql = new MySqlConnection(source.ConnectionString);
+        try
+        {
+            await mySql.OpenAsync(ct);
+            return mySql;
+        }
+        catch
+        {
+            await mySql.DisposeAsync();
+            throw;
+        }
+    }
 
-        var liveDb = options.LegacySensorDatabase;
-        var liveTable = options.LegacySensorTable;
+    private async Task<ExecutorOutcome> ExecuteSegmentAsync(MySqlConnection mySql, ClaimedRequest claimed,
+        string sourceDb, string sourceTable, int stepNo, long overlap, long? limit, CancellationToken ct)
+    {
         var upperTime = UpperBound();
-        var scan = await coordinator.GetScanProgressAsync(claimed, options.OverlapIds, options.BatchSize,
-            () => QueryUpperBoundAsync(mySql, liveDb, liveTable, ct), ct);
+        var scan = await coordinator.GetScanProgressAsync(claimed, overlap, Math.Max(1, options.BatchSize),
+            () => QueryUpperBoundAsync(mySql, sourceDb, sourceTable, ct), ct, stepNo);
         var upperId = scan.Upper;
         var committed = claimed.Checkpoint;
         var scanCursor = scan.Cursor;
@@ -51,19 +121,22 @@ public sealed class SensorLiveExecutor(
         var pendingPageEnd = scan.PendingPageEnd;
         var total = BatchCounts.Empty;
 
-        while (true)
+        while (limit is null || total.Inserted + total.Quarantined < limit)
         {
+            // 每个输入行最多消耗一个额度。重复行不占额度，继续从本页结尾读取。
+            var pageSize = limit is null
+                ? scan.PageSize : (int)Math.Min(scan.PageSize, limit.Value - total.Inserted - total.Quarantined);
             var page = new List<Reading>();
             await using (var cmd = mySql.CreateCommand())
             {
                 cmd.CommandText = $"""
                     SELECT ID, Device_ID, Device_Code, ReportTime, ReportValue
-                    FROM {MirrorSync.MySqlIdent(liveDb)}.{MirrorSync.MySqlIdent(liveTable)}
+                    FROM {MirrorSync.MySqlIdent(sourceDb)}.{MirrorSync.MySqlIdent(sourceTable)}
                     WHERE ID > @w AND ID <= @u ORDER BY ID LIMIT @n
                     """;
                 cmd.Parameters.AddWithValue("@w", scanCursor);
                 cmd.Parameters.AddWithValue("@u", pendingPageEnd ?? upperId);
-                cmd.Parameters.AddWithValue("@n", scan.PageSize);
+                cmd.Parameters.AddWithValue("@n", pageSize);
                 cmd.CommandTimeout = 300;
                 await using var reader = await cmd.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))
@@ -72,7 +145,7 @@ public sealed class SensorLiveExecutor(
                         reader.GetInt64(0),
                         reader.IsDBNull(1) ? 0 : reader.GetInt64(1),
                         reader.IsDBNull(2) ? null : reader.GetString(2),
-                        reader.GetDateTime(3),
+                        reader.IsDBNull(3) ? null : reader.GetDateTime(3),
                         reader.IsDBNull(4) ? null : reader.GetString(4)));
                 }
             }
@@ -89,12 +162,12 @@ public sealed class SensorLiveExecutor(
 
             var pageMaxId = page[^1].Id;
             var map = await LoadDeviceMapAsync(page.Select(r => r.DeviceId).Distinct().ToList(), ct);
-            var classified = Classify(page, map, upperTime, liveDb, liveTable);
+            var classified = Classify(page, map, upperTime, sourceDb, sourceTable);
             await EnsurePartitionsAsync(classified.Good.Select(g => g.Time), ct);
 
             seqNo++;
             var batchId = await coordinator.EnsurePlanAsync(
-                claimed, 1, seqNo, scanCursor, pageMaxId, ConversionVersion, ct, checkpointBefore: committed);
+                claimed, stepNo, seqNo, scanCursor, pageMaxId, ConversionVersion, ct, checkpointBefore: committed);
             var result = await coordinator.ExecuteAsync(
                 batchId, claimed, pageMaxId, upperId, null,
                 (conn, tx, innerCt) => WriteBatchAsync(conn, tx, page.Count, classified, innerCt),
@@ -119,12 +192,12 @@ public sealed class SensorLiveExecutor(
         return ExecutorOutcome.Succeeded(total);
     }
 
-    private sealed record Reading(long Id, long DeviceId, string? Code, DateTime Time, string? Value);
+    private sealed record Reading(long Id, long DeviceId, string? Code, DateTime? Time, string? Value);
 
     private sealed record GoodReading(int SensorId, long LegacyId, DateTime Time, double Value);
 
     private sealed record QuarantinedReading(
-        long LegacyId, long DeviceId, string? Code, DateTime Time, string? Value, string Reason);
+        long LegacyId, long DeviceId, string? Code, DateTime? Time, string? Value, string Reason);
 
     private sealed record Classification(
         List<GoodReading> Good,
@@ -154,13 +227,13 @@ public sealed class SensorLiveExecutor(
                 continue;
             }
 
-            if (row.Time < QuarantineSql.MinDataTime || row.Time >= upperTime)
+            if (row.Time is not { } time || time < QuarantineSql.MinDataTime || time >= upperTime)
             {
                 bad.Add(new QuarantinedReading(row.Id, row.DeviceId, row.Code, row.Time, row.Value, EtlSchema.ReasonTimeOutOfRange));
                 continue;
             }
 
-            good.Add(new GoodReading(sensorId, row.Id, row.Time, value));
+            good.Add(new GoodReading(sensorId, row.Id, time, value));
         }
 
         return new Classification(good, bad, legacyTable);
@@ -169,6 +242,26 @@ public sealed class SensorLiveExecutor(
     private async Task<BatchCounts> WriteBatchAsync(
         NpgsqlConnection conn, NpgsqlTransaction tx, int scanned, Classification l, CancellationToken ct)
     {
+        // 与重放保持同一加锁顺序：先锁隔离行，再写目标读数。
+        long quarantinedNew = 0;
+        foreach (var row in l.Quarantined)
+        {
+            await using var bad = new NpgsqlCommand("""
+                INSERT INTO legacy_mirror.quarantine_readings
+                    (legacy_table, legacy_id, device_id, device_code, report_time, report_value, reason)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (legacy_table, legacy_id) DO NOTHING
+                """, conn, tx);
+            bad.Parameters.AddWithValue(l.LegacyTable);
+            bad.Parameters.AddWithValue(row.LegacyId);
+            bad.Parameters.AddWithValue(row.DeviceId);
+            bad.Parameters.AddWithValue((object?)row.Code ?? DBNull.Value);
+            bad.Parameters.AddWithValue(NpgsqlDbType.Timestamp, (object?)row.Time ?? DBNull.Value);
+            bad.Parameters.AddWithValue((object?)row.Value ?? DBNull.Value);
+            bad.Parameters.AddWithValue(row.Reason);
+            quarantinedNew += await bad.ExecuteNonQueryAsync(ct);
+        }
+
         const string staging = "pg_temp.migrator_sensor_page";
         const string names = "legacy_id, sensor_id, recorded_at, value";
         if (l.Good.Count > 0)
@@ -229,25 +322,6 @@ public sealed class SensorLiveExecutor(
             }
         }
 
-        long quarantinedNew = 0;
-        foreach (var row in l.Quarantined)
-        {
-            await using var bad = new NpgsqlCommand("""
-                INSERT INTO legacy_mirror.quarantine_readings
-                    (legacy_table, legacy_id, device_id, device_code, report_time, report_value, reason)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
-                ON CONFLICT (legacy_table, legacy_id) DO NOTHING
-                """, conn, tx);
-            bad.Parameters.AddWithValue(l.LegacyTable);
-            bad.Parameters.AddWithValue(row.LegacyId);
-            bad.Parameters.AddWithValue(row.DeviceId);
-            bad.Parameters.AddWithValue((object?)row.Code ?? DBNull.Value);
-            bad.Parameters.AddWithValue(row.Time);
-            bad.Parameters.AddWithValue((object?)row.Value ?? DBNull.Value);
-            bad.Parameters.AddWithValue(row.Reason);
-            quarantinedNew += await bad.ExecuteNonQueryAsync(ct);
-        }
-
         var unchanged = scanned - inserted - quarantinedNew;
         return new BatchCounts(scanned, inserted, 0, Math.Max(0, unchanged), quarantinedNew);
     }
@@ -273,7 +347,7 @@ public sealed class SensorLiveExecutor(
         return map;
     }
 
-    private async Task EnsurePartitionsAsync(IEnumerable<DateTime> times, CancellationToken ct)
+    internal async Task EnsurePartitionsAsync(IEnumerable<DateTime> times, CancellationToken ct)
     {
         var months = times.Select(t => new DateTime(t.Year, t.Month, 1)).Distinct().ToList();
         if (months.Count == 0)
