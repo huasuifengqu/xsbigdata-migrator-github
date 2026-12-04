@@ -1,0 +1,12 @@
+@page "/denied"
+@attribute [AllowAnonymous]
+
+<section class="panel narrow">
+    <h1>操作未完成</h1>
+    <p role="alert">@Message</p>
+    <a href="/">返回控制台</a>
+</section>
+
+@code {
+    [Parameter] public string Message { get; set; } = "当前账号没有操作权限。";
+}

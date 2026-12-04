@@ -1,0 +1,47 @@
+:root {
+    font: 15px/1.55 system-ui, "Microsoft YaHei", sans-serif;
+    color: #192639;
+    background: #f3f6fa;
+    --line: #d7e0eb;
+    --accent: #174f86;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+header { background: #173654; color: #fff; }
+nav, main { width: min(1280px, 100%); margin: auto; padding: 1rem clamp(1rem, 4vw, 2.5rem); }
+nav { display: flex; align-items: center; gap: 1rem; min-height: 4rem; }
+nav .brand { margin-inline-end: auto; color: inherit; font-weight: 700; text-decoration: none; }
+main { padding-block: 1.75rem 3rem; }
+h1 { margin: 0 0 1.25rem; font-size: clamp(1.5rem, 4vw, 2rem); }
+h2 { font-size: 1.25rem; margin-block: 1.75rem .75rem; }
+a { color: var(--accent); }
+a:hover { text-decoration-thickness: 2px; }
+.panel, .table-wrap { border: 1px solid var(--line); border-radius: .55rem; background: white; }
+.panel { padding: 1.3rem; }
+.narrow { max-width: 34rem; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+th, td { padding: .7rem .85rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { background: #eaf1f8; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+code { white-space: nowrap; }
+small { display: block; color: #4d5f72; overflow-wrap: anywhere; }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: .8rem; }
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; padding: .35rem .8rem; border: 1px solid var(--accent); border-radius: .35rem; background: var(--accent); color: white; }
+button:hover { background: #123d67; }
+button.secondary { background: white; color: var(--accent); border-color: var(--line); }
+button.secondary:hover { background: #eaf1f8; }
+.fields { display: grid; gap: .9rem; }
+.fields label { display: grid; gap: .3rem; }
+.fields input:not([type=checkbox]), .fields select, .fields textarea { padding: .5rem; border: 1px solid #97a9bd; border-radius: .35rem; width: 100%; }
+.fields .check { display: flex; gap: .45rem; }
+.fields button { justify-self: start; }
+.detail { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .4rem 1rem; }
+dt { font-weight: 600; }
+dd { margin: 0; overflow-wrap: anywhere; }
+dd code { white-space: normal; }
+@media (max-width: 520px) {
+    .detail { grid-template-columns: 1fr; }
+    dd { margin-bottom: .3rem; }
+}

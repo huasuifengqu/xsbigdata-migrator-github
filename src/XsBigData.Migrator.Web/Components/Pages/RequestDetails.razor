@@ -1,0 +1,107 @@
+@page "/requests/{Id:guid}"
+@attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inject RequestService Requests
+@inject JobConfigurationService Jobs
+
+<p><a href="/">返回作业列表</a></p>
+@if (request is null)
+{
+    <h1>请求不存在</h1>
+}
+else
+{
+    <h1>请求详情</h1>
+    <dl class="panel detail">
+        <dt>请求编号</dt><dd><code>@request.RequestId</code></dd>
+        <dt>作业</dt><dd><a href="@($"/jobs/{Uri.EscapeDataString(request.JobKey)}/history")">@request.JobKey</a></dd>
+        @if (revision is not null)
+        {
+            <dt>修订 / 源世代</dt><dd>@revision.Revision / @revision.SourceEpoch</dd>
+            <dt>源表 / 模式</dt><dd>@(revision.SourceTable ?? "—") / @revision.Mode</dd>
+        }
+        <dt>状态</dt><dd><strong>@ConsoleText.Status(request.Status)</strong></dd>
+        <dt>来源</dt><dd>@request.TriggerSource</dd>
+        <dt>提交时间（北京时间）</dt><dd>@ConsoleText.Time(request.CreatedAt)</dd>
+        @if (request.QueueReason is { } reason)
+        {
+            <dt>等待原因</dt><dd>@ConsoleText.Error(reason, IsOperator)</dd>
+        }
+        @if (request.LastError is { } error)
+        {
+            <dt>执行原因</dt><dd>@ConsoleText.Error(error, IsOperator)</dd>
+        }
+    </dl>
+    <div class="actions">
+        <a href="@($"/requests/{Id:D}")">刷新状态</a>
+        @if (IsOperator && request.Status is ("queued" or "running"))
+        {
+            <form method="post" action="@($"/console/requests/{Id:D}/cancel")">
+                <AntiforgeryToken />
+                <button type="submit" class="secondary">取消请求</button>
+            </form>
+        }
+    </div>
+    <h2>执行尝试</h2>
+    @if (request.Attempts.Count == 0)
+    {
+        <p>尚无执行尝试。</p>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th>序号</th><th>Worker</th><th>状态</th><th>开始</th><th>结束</th><th>原因</th></tr></thead>
+                <tbody>
+                @foreach (var attempt in request.Attempts)
+                {
+                    <tr><td>@attempt.AttemptNo</td><td>@attempt.WorkerInstance</td><td>@ConsoleText.Status(attempt.Status)</td>
+                        <td>@ConsoleText.Time(attempt.StartedAt)</td><td>@ConsoleText.Time(attempt.FinishedAt)</td>
+                        <td>@ConsoleText.Error(attempt.LastError, IsOperator)</td></tr>
+                }
+                </tbody>
+            </table>
+        </div>
+    }
+    <h2>已提交批次</h2>
+    @if (request.Batches.Count == 0)
+    {
+        <p>尚无已提交批次。</p>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th>批次编号</th><th>步骤 / 序号</th><th>输入范围</th><th>扫描</th><th>新增</th><th>更新</th><th>未变</th><th>隔离</th><th>检查点</th></tr></thead>
+                <tbody>
+                @foreach (var batch in request.Batches)
+                {
+                    <tr><td><code>@batch.BatchId</code></td><td>@batch.StepNo / @batch.SeqNo</td><td>@batch.InputFrom → @batch.InputTo</td>
+                        <td>@batch.ScannedRows</td><td>@batch.InsertedRows</td><td>@batch.UpdatedRows</td><td>@batch.UnchangedRows</td>
+                        <td>@batch.QuarantinedRows</td><td>@batch.CheckpointAfter</td></tr>
+                }
+                </tbody>
+            </table>
+        </div>
+    }
+}
+
+@code {
+    [Parameter] public Guid Id { get; set; }
+    [CascadingParameter] public HttpContext Http { get; set; } = default!;
+    private RequestView? request;
+    private RequestRevision? revision;
+    private bool IsOperator => Http.User.IsInRole("operator");
+
+    protected override async Task OnParametersSetAsync()
+    {
+        request = await Requests.GetAsync(Id, Http.RequestAborted);
+        if (request is not null)
+        {
+            revision = await Jobs.GetRequestRevisionAsync(Id, Http.RequestAborted);
+        }
+        else if (!Http.Response.HasStarted)
+        {
+            Http.Response.StatusCode = 404;
+        }
+    }
+}

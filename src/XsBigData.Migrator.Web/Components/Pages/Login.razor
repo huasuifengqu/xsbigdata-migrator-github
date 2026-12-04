@@ -1,0 +1,37 @@
+@page "/login"
+@attribute [AllowAnonymous]
+@inject ControlAccounts Accounts
+
+<section class="panel narrow">
+    @if (needsSetup)
+    {
+        <h1>初始化管理员</h1>
+        <form class="fields" method="post" action="/auth/setup">
+            <AntiforgeryToken />
+            <label>账号 <input name="username" autocomplete="username" required minlength="3" maxlength="100" /></label>
+            <label>显示名 <input name="displayName" required maxlength="100" /></label>
+            <label>密码 <input name="password" type="password" autocomplete="new-password" required minlength="8" /></label>
+            <button type="submit">初始化</button>
+        </form>
+    }
+    else
+    {
+        <h1>登录</h1>
+        <form class="fields" method="post" action="/auth/login">
+            <AntiforgeryToken />
+            <input type="hidden" name="returnUrl" value="@ReturnUrl" />
+            <label>账号 <input name="username" autocomplete="username" required /></label>
+            <label>密码 <input name="password" type="password" autocomplete="current-password" required /></label>
+            <button type="submit">登录</button>
+        </form>
+    }
+</section>
+
+@code {
+    [CascadingParameter] public HttpContext Http { get; set; } = default!;
+    [SupplyParameterFromQuery] public string? ReturnUrl { get; set; }
+    private bool needsSetup;
+
+    protected override async Task OnInitializedAsync() =>
+        needsSetup = await Accounts.NeedsSetupAsync(Http.RequestAborted);
+}

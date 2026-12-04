@@ -1,0 +1,51 @@
+@page "/jobs/{Id:guid}/edit"
+@attribute [Authorize(Policy = AppPolicies.Operator)]
+@inject JobConfigurationService Jobs
+
+<p><a href="/">返回作业列表</a></p>
+@if (job is not null)
+{
+    <section class="panel narrow">
+        <h1>编辑作业</h1>
+        <p>@job.JobKey · 修订 @job.Revision · 源世代 @job.SourceEpoch</p>
+        <form class="fields" method="post" action="@($"/console/jobs/{Id:D}/save")">
+            <AntiforgeryToken />
+            <input type="hidden" name="revision" value="@job.Revision" />
+            <label class="check"><input type="checkbox" name="enabled" value="true" checked="@job.Enabled" /> 启用</label>
+            <label>周期（秒） <input name="intervalSeconds" type="number" min="1" value="@job.IntervalSeconds" required /></label>
+            @if (job.Kind == "mirror")
+            {
+                <label>源表 <input name="sourceTable" value="@job.SourceTable" required /></label>
+                <label>同步模式
+                    <select name="mode" value="@job.Mode">
+                        <option value="auto">自动</option>
+                        <option value="incremental">增量</option>
+                        <option value="full">全量</option>
+                    </select>
+                </label>
+                <small>修改源表或同步模式会建立新的源世代并使用独立检查点。</small>
+            }
+            <label>备注 <textarea name="note" maxlength="2000" rows="3">@job.Note</textarea></label>
+            <button type="submit">保存配置</button>
+        </form>
+    </section>
+}
+else
+{
+    <h1>作业不存在</h1>
+}
+
+@code {
+    [Parameter] public Guid Id { get; set; }
+    [CascadingParameter] public HttpContext Http { get; set; } = default!;
+    private JobConfiguration? job;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        job = await Jobs.GetAsync(Id, Http.RequestAborted);
+        if (job is null && !Http.Response.HasStarted)
+        {
+            Http.Response.StatusCode = 404;
+        }
+    }
+}

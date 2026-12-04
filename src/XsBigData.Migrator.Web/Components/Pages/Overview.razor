@@ -1,0 +1,64 @@
+@page "/"
+@attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inject JobConfigurationService Jobs
+@inject RequestService Requests
+
+<h1>同步作业</h1>
+@if (jobs.Count == 0)
+{
+    <p>尚未配置作业。请先导入旧作业配置。</p>
+}
+else
+{
+    <div class="table-wrap">
+        <table>
+            <thead><tr><th>作业</th><th>源表</th><th>模式</th><th>调度</th><th>修订 / 源世代</th><th>操作</th></tr></thead>
+            <tbody>
+                @foreach (var job in jobs)
+                {
+                    <tr>
+                        <td><strong>@job.JobKey</strong>@if (!string.IsNullOrEmpty(job.Note)) { <small>@job.Note</small> }</td>
+                        <td>@(job.SourceTable ?? "—")</td><td>@job.Mode</td>
+                        <td>@(job.Enabled ? $"{job.IntervalSeconds} 秒" : "停用")</td>
+                        <td>@job.Revision / @job.SourceEpoch</td>
+                        <td>
+                            <div class="actions">
+                                <a href="@($"/jobs/{Uri.EscapeDataString(job.JobKey)}/history")">历史</a>
+                                @if (Http.User.IsInRole("operator"))
+                                {
+                                    <a href="@($"/jobs/{job.JobId:D}/edit")">编辑</a>
+                                    @if (job.Enabled)
+                                    {
+                                        <form method="post" action="/console/requests" data-enhance="false">
+                                            <AntiforgeryToken />
+                                            <input type="hidden" name="jobKey" value="@job.JobKey" />
+                                            <input type="hidden" name="submissionKey" value="@submissionKeys[job.JobId]" />
+                                            <button type="submit">立即同步</button>
+                                        </form>
+                                    }
+                                }
+                            </div>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+<h2>最近请求</h2>
+<RequestList Items="requests" />
+
+@code {
+    [CascadingParameter] public HttpContext Http { get; set; } = default!;
+    private IReadOnlyList<JobConfiguration> jobs = [];
+    private IReadOnlyList<RequestSummary> requests = [];
+    private Dictionary<Guid, Guid> submissionKeys = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        jobs = await Jobs.ListAsync(Http.RequestAborted);
+        submissionKeys = jobs.ToDictionary(job => job.JobId, _ => RequestId.New());
+        requests = await Requests.ListSummariesAsync(null, Http.RequestAborted);
+    }
+}

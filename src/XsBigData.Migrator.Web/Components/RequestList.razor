@@ -1,0 +1,25 @@
+@if (Items.Count == 0)
+{
+    <p>暂无请求。</p>
+}
+else
+{
+    <div class="table-wrap">
+        <table>
+            <thead><tr><th>请求编号</th><th>作业</th><th>修订</th><th>状态</th><th>提交时间（北京时间）</th></tr></thead>
+            <tbody>
+                @foreach (var item in Items)
+                {
+                    <tr>
+                        <td><a href="@($"/requests/{item.Id:D}")"><code>@item.Id</code></a></td><td>@item.JobKey</td>
+                        <td>@item.Revision</td><td>@ConsoleText.Status(item.Status)</td><td>@ConsoleText.Time(item.CreatedAt)</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+@code {
+    [Parameter, EditorRequired] public IReadOnlyList<RequestSummary> Items { get; set; } = [];
+}
