@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="MySqlCdc" Version="4.0.1" />
     <PackageReference Include="Npgsql" Version="10.0.3" />
   </ItemGroup>
 
