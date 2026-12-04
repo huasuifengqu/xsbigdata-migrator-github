@@ -326,10 +326,12 @@ public sealed class MirrorSync(IOptions<Infrastructure.MigratorOptions> options,
     }
 
     /// <summary>从 information_schema 读列清单(按原始序),推导 PG 类型与小写列名。</summary>
-    public static async Task<List<MirrorColumn>> LoadColumnsAsync(MySqlConnection connection, string database, string table, CancellationToken ct)
+    public static async Task<List<MirrorColumn>> LoadColumnsAsync(MySqlConnection connection, string database, string table, CancellationToken ct,
+        MySqlTransaction? transaction = null)
     {
         var columns = new List<MirrorColumn>();
         await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = """
             SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE,
                    IFNULL(CHARACTER_MAXIMUM_LENGTH, 0), IFNULL(NUMERIC_PRECISION, 0), IFNULL(NUMERIC_SCALE, 0)
@@ -766,16 +768,17 @@ public sealed class MirrorSync(IOptions<Infrastructure.MigratorOptions> options,
     /// S0-04:MAX(自增列) 的可判定版本。MySQL 对 bigint unsigned 返回 decimal/ulong,
     /// 超出 long.MaxValue 时无法作为水位;返回溢出原值,由调用方登记坏行并停在已提交边界。
     /// </summary>
-    private static async Task<(long Value, string? Overflow)> QuerySourceMaxCheckedAsync(
+    internal static async Task<(long Value, string? Overflow)> QuerySourceMaxCheckedAsync(
         MySqlConnection mySql, string database, string table, string idColumn, CancellationToken ct)
     {
         await using var cmd = mySql.CreateCommand();
-        cmd.CommandText = $"SELECT COALESCE(MAX({MySqlIdent(idColumn)}), 0) FROM {MySqlIdent(database)}.{MySqlIdent(table)}";
+        // MySQL 5.7 的 COALESCE(MAX(unsigned_id), 0) 会按有符号整数截断最大值。
+        cmd.CommandText = $"SELECT MAX({MySqlIdent(idColumn)}) FROM {MySqlIdent(database)}.{MySqlIdent(table)}";
         cmd.CommandTimeout = 120;
         var raw = await cmd.ExecuteScalarAsync(ct);
         try
         {
-            return (Convert.ToInt64(raw), null);
+            return (raw is null or DBNull ? 0 : Convert.ToInt64(raw), null);
         }
         catch (OverflowException)
         {
@@ -816,7 +819,7 @@ public sealed class MirrorSync(IOptions<Infrastructure.MigratorOptions> options,
     };
 
     /// <summary>向 COPY 二进制流写入一行:空值 WriteNull,其余按列的 NpgsqlDbType 写入(全量/增量共用)。</summary>
-    private static async Task WriteCopyRowAsync(NpgsqlBinaryImporter writer, object?[] values, NpgsqlDbType[] types, CancellationToken ct)
+    internal static async Task WriteCopyRowAsync(NpgsqlBinaryImporter writer, object?[] values, NpgsqlDbType[] types, CancellationToken ct)
     {
         await writer.StartRowAsync(ct);
         for (var i = 0; i < values.Length; i++)
