@@ -7,7 +7,7 @@
 
 ## 阶段 2 独立宿主测试
 
-在隔离的 PostgreSQL 测试目标库中，以迁移身份运行 CLI 的 `migrate`，应用控制库迁移至版本 11。有旧 SQLite 配置时，可用 `import-legacy --sqlite <文件>` 导入账号和作业。测试目标库应先准备主系统结构，再执行 `scripts/control/roles.sql` 并为独立 Web 登录授予 `migrator_web`。启动宿主时通过环境配置对应身份的连接串。
+在隔离的 PostgreSQL 测试目标库中，以迁移身份运行 CLI 的 `migrate`，应用控制库迁移至版本 12。有旧 SQLite 配置时，可用 `import-legacy --sqlite <文件>` 导入账号和作业。测试目标库应先准备主系统结构，再执行 `scripts/control/roles.sql` 并为独立 Web 登录授予 `migrator_web`。启动宿主时通过环境配置对应身份的连接串。
 
 ```bash
 dotnet build XsBigData.Migrator.slnx -c Release
@@ -80,7 +80,7 @@ Docker MySQL 5.7.44 / PostgreSQL 18.7 夹具验证了真实日志清理、换源
 
 ### 逐作业健康、告警与指标
 
-Web 提供三层探针：`/health/live` 只表示进程存活；`/health/ready` 检查控制库可用且迁移版本不低于 11；`/health` 匿名访问时保持原有摘要（`status`、`contract`、空 `checks`），带登录会话或 `X-Api-Key` 时返回逐作业明细。`/operations/health` 是同一数据的登录页，逐作业列出最近尝试、最近成功、最近实质变化、源位置、目标检查点、最老排队时间与失败原因。
+Web 提供三层探针：`/health/live` 只表示进程存活；`/health/ready` 检查控制库可用且迁移版本不低于 12；`/health` 匿名访问时保持原有摘要（`status`、`contract`、空 `checks`），带登录会话或 `X-Api-Key` 时返回逐作业明细。`/operations/health` 是同一数据的登录页，逐作业列出最近尝试、最近成功、最近实质变化、源位置、目标检查点、最老排队时间与失败原因。
 
 健康判定按启用状态和预期调度周期区分未首跑、空跑或无变化、运行中、等待重试、源数据积压、同步超期、源数据停更、失败、暂停和取消。`Control__Health__ExpectedUpdateSeconds__<作业键>`（秒）为作业声明源更新周期，只有配置了该值的作业才判定停更；静态表空跑或回读无变化保持空跑状态，不计落后。`Control__Health__PollSeconds` 控制扫描间隔，`Control__Health__ProbeTimeoutSeconds` 控制探针超时。
 
@@ -94,6 +94,19 @@ dotnet test --project tests/XsBigData.Migrator.DbTests/XsBigData.Migrator.DbTest
 ```
 
 `Control__Health__ExpectedUpdateSeconds__$sensorReadings` 默认取 `Migrator__StagnationThresholdMinutes` 的分钟数换算，可单独覆盖。
+
+### Linux 部署与切换
+
+Web、Worker、Relay 与 CLI 分别发布为独立进程单元，过渡期可用 `legacy-relay` 只运行旧阀门转发。发布、systemd 单元、环境样例、数据库登录身份模板、权限隔离自检与旧组件停用清单见 [deploy/README.md](deploy/README.md)。
+
+```bash
+./deploy/publish.sh                    # 产出 web/worker/relay/cli/legacy-relay 发布包
+sudo ./deploy/install.sh <包目录> <版本>  # 安装用户、单元、环境样例与 CLI 包装器
+sudo xsb-migrator-migrate migrate      # 发布步骤:结构迁移
+sudo xsb-migrator-verify-isolation     # 权限隔离自检
+```
+
+固定 schema 由控制库迁移 `012_runtime_schemas.sql` 创建；常规启动只校验版本（Web/Worker 要求 12，Relay 要求 3）。旧 daemon 停用前先启动 `xsbigdata-migrator-legacy-relay.service`，advisory lock 保证设备日志只有一个消费者。
 
 ## 功能
 
