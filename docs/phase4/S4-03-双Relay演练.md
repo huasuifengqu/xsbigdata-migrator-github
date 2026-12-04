@@ -1,6 +1,6 @@
 # S4-03 影子核对、单 Relay 接管与灾备演练
 
-2026-12-04，北京时间。Windows 11 上使用本机 PostgreSQL 18.6 与 MySQL 9.7 夹具（3307）的一次性库，两个真实 `XsBigData.Migrator.Relay` 进程、一个模拟回执端 `XsBigData.Migrator.ValveSim`（扮演老采集机，只读写 `yw_c_control_log_tbl`）。控制库版本 13，两仓基线为目标架构 S4 工作树。
+2026-12-04，北京时间。Windows 11 上使用本机 PostgreSQL 18.6 与 MySQL 9.7 夹具（3307）的一次性库，两个真实 `XsBigData.Migrator.Relay` 进程、一个模拟回执端 `XsBigData.Migrator.ValveSim`（扮演老采集机，只读写 `yw_c_control_log_tbl`）。控制库版本 13；迁移器交付提交 `f898a19`，主系统交付提交 `8de1ca3`。
 
 ```powershell
 pwsh -NoProfile -File ./scripts/test-db/s4-03.ps1

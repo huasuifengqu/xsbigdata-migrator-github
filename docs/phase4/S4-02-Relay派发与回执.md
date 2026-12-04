@@ -1,6 +1,6 @@
 # S4-02 Relay 派发意图、旧库幂等与回执恢复
 
-日期 2026-12-04。仓库 M（`xsbigdata-migrator-github`），基线 `ac36a0e` 加本阶段工作树。控制库迁移升至 **13**（`013_valve_relay.sql`），共享契约不变（1.1.0）。
+日期 2026-12-04。仓库 M（`xsbigdata-migrator-github`），基线 `ac36a0e`，交付提交 `f898a19`。控制库迁移升至 **13**（`013_valve_relay.sql`），共享契约不变（1.1.0）。
 
 ## 意图与发送资格
 
