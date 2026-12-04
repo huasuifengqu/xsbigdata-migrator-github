@@ -1,0 +1,36 @@
+[Unit]
+Description=XsBigData Migrator ETL Worker
+Documentation=file:/opt/xsbigdata-migrator/README.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xsb-etl
+Group=xsb-etl
+EnvironmentFile=-/etc/xsbigdata-migrator/worker.env
+WorkingDirectory=/opt/xsbigdata-migrator/current/worker
+ExecStart=/usr/bin/dotnet /opt/xsbigdata-migrator/current/worker/XsBigData.Migrator.Worker.dll
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+KillSignal=SIGINT
+SyslogIdentifier=xsb-migrator-worker
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# 资源配额:按现场容量调整;可用 systemd drop-in 覆盖而不改本单元。
+#CPUQuota=200%
+#MemoryMax=2G
+#TasksMax=512
+#LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

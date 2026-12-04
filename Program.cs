@@ -22,6 +22,22 @@ using XsBigData.Migrator.Services;
 
 // 老库 → PG18 迁移/定期同步服务(方案:document/Migrator-Blazor改造方案-2026-09-02.md;
 // 不带参数启动 = 服务模式:Blazor 网页 + SyncDaemonService 常驻;--cli <动词> = 无人值守 CLI 模式)
+//
+// S2-08 过渡版本:--relay-only 只运行旧阀门转发(不启动 Web、ETL、手动队列)。
+// 停旧 daemon 后用它维持唯一设备回执通道;旧 relay 的 advisory lock 保证与旧进程/其他副本互斥。
+if (args.Any(arg => string.Equals(arg, "--relay-only", StringComparison.Ordinal)))
+{
+    var relayBuilder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+    {
+        Args = args.Where(arg => !string.Equals(arg, "--relay-only", StringComparison.Ordinal)).ToArray(),
+        ContentRootPath = AppContext.BaseDirectory,
+    });
+    relayBuilder.Services.AddHostedService<ValveCommandRelayService>();
+    using var relayHost = relayBuilder.Build();
+    await relayHost.RunAsync();
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 var config = builder.Configuration;
 

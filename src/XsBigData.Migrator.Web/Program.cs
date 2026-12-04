@@ -40,10 +40,23 @@ if (builder.Configuration["Control:Web:KeyPath"] is { Length: > 0 } keyPath)
 }
 
 var app = builder.Build();
-var database = app.Services.GetRequiredService<ControlDatabase>();
+var controlDatabase = app.Services.GetRequiredService<ControlDatabase>();
 if (app.Services.GetRequiredService<ControlOptions>().MigrateOnStart)
 {
-    await database.MigrateAsync();
+    await controlDatabase.MigrateAsync();
+}
+else
+{
+    // S2-08:结构迁移是发布步骤,常规启动只校验兼容版本,不带病运行。
+    // 启动瞬间数据库不可达时保留进程存活,由 /health/ready 暴露 503;版本过低仍直接拒绝启动。
+    try
+    {
+        await controlDatabase.VerifyVersionAsync(JobHealthService.RequiredSchemaVersion);
+    }
+    catch (NpgsqlException ex) when (ex is not PostgresException)
+    {
+        app.Logger.LogWarning(ex, "启动期控制库不可达,跳过版本校验;健康探针将报告未就绪");
+    }
 }
 
 app.Use(async (http, next) =>

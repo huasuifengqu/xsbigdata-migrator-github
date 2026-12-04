@@ -16,16 +16,21 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'migrator_worker') THEN
         CREATE ROLE migrator_worker NOLOGIN;
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'migrator_relay') THEN
+        CREATE ROLE migrator_relay NOLOGIN;
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'migrator_query') THEN
         CREATE ROLE migrator_query NOLOGIN;
     END IF;
 END $$;
 
 CREATE SCHEMA IF NOT EXISTS staging;
+CREATE SCHEMA IF NOT EXISTS legacy_mirror;
 GRANT USAGE, CREATE ON SCHEMA staging TO migrator_worker;
+GRANT USAGE, CREATE ON SCHEMA legacy_mirror TO migrator_worker;
 
-GRANT USAGE ON SCHEMA control TO migrator_web, migrator_cli, migrator_worker, migrator_query;
-GRANT USAGE ON SCHEMA legacy_mirror TO migrator_web, migrator_worker, migrator_query;
+GRANT USAGE ON SCHEMA control TO migrator_web, migrator_cli, migrator_worker, migrator_relay, migrator_query;
+GRANT USAGE ON SCHEMA legacy_mirror TO migrator_web, migrator_query;
 GRANT USAGE ON SCHEMA public TO migrator_worker, migrator_query;
 
 -- 迁移角色:结构变更
@@ -92,7 +97,12 @@ REVOKE INSERT, UPDATE, DELETE ON control.batch_commit FROM migrator_worker;
 GRANT EXECUTE ON FUNCTION control.begin_batch(uuid, uuid) TO migrator_worker;
 GRANT EXECUTE ON FUNCTION control.finish_batch(uuid, uuid, bigint, bigint, bigint, bigint, bigint, bigint, text) TO migrator_worker;
 
-REVOKE SELECT ON control.app_user FROM migrator_worker, migrator_query;
+-- Relay(S2-08):独立身份只上报心跳和读取兼容版本;设备命令协议由 S4-02 扩展。
+GRANT SELECT ON control.schema_migration TO migrator_relay;
+GRANT SELECT ON control.worker_instance TO migrator_relay;
+GRANT INSERT, UPDATE ON control.worker_instance TO migrator_relay;
+
+REVOKE SELECT ON control.app_user FROM migrator_worker, migrator_relay, migrator_query;
 
 -- 目标数据写权限(仅明确列出的表;禁止写 alert/control 之外的主系统表)
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA legacy_mirror TO migrator_worker;

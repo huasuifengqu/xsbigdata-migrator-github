@@ -1,0 +1,34 @@
+[Unit]
+Description=XsBigData Migrator Web 控制台
+Documentation=file:/opt/xsbigdata-migrator/README.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xsb-web
+Group=xsb-web
+EnvironmentFile=-/etc/xsbigdata-migrator/web.env
+WorkingDirectory=/opt/xsbigdata-migrator/current/web
+ExecStart=/usr/bin/dotnet /opt/xsbigdata-migrator/current/web/XsBigData.Migrator.Web.dll
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+SyslogIdentifier=xsb-migrator-web
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# Data Protection 密钥与会话材料只落在本目录,权限 0700。
+StateDirectory=xsbigdata-migrator/web
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

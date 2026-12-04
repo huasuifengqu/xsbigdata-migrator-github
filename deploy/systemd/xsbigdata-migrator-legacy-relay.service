@@ -1,0 +1,32 @@
+[Unit]
+Description=XsBigData Migrator Legacy Relay(过渡版本,仅旧阀门转发)
+Documentation=file:/opt/xsbigdata-migrator/README.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+# 与旧 daemon 互斥:两者共用同一 advisory lock;停旧 daemon 后本单元立即接管设备日志。
+
+[Service]
+Type=simple
+User=xsb-legacy-relay
+Group=xsb-legacy-relay
+EnvironmentFile=-/etc/xsbigdata-migrator/legacy-relay.env
+WorkingDirectory=/opt/xsbigdata-migrator/current/legacy-relay
+ExecStart=/usr/bin/dotnet /opt/xsbigdata-migrator/current/legacy-relay/XsBigData.Migrator.dll --relay-only
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+SyslogIdentifier=xsb-migrator-legacy-relay
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

@@ -20,7 +20,7 @@ public sealed record JobHealthReport(bool DatabaseReady, DateTimeOffset Observed
 
 public sealed class JobHealthService(ControlDatabase database, ControlOptions options, TimeProvider clock)
 {
-    public const int RequiredSchemaVersion = 11;
+    public const int RequiredSchemaVersion = 12;
 
     public async Task<JobHealthReport> ProbeAsync(bool includeJobs, CancellationToken ct = default)
     {

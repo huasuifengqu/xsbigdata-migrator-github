@@ -367,12 +367,7 @@ public sealed class MirrorSync(IOptions<Infrastructure.MigratorOptions> options,
     /// <summary>建 legacy_mirror schema 与镜像表(存在即跳过;新列自动补挂,容忍老库加列演进)。</summary>
     public static async Task EnsureTableAsync(NpgsqlConnection pg, string table, List<MirrorColumn> columns, LegacyTableInfo info, CancellationToken ct)
     {
-        await using (var cmd = pg.CreateCommand())
-        {
-            cmd.CommandText = "CREATE SCHEMA IF NOT EXISTS legacy_mirror";
-            await cmd.ExecuteNonQueryAsync(ct);
-        }
-
+        // schema 由发布步骤(004 迁移 + roles.sql)创建;运行期不再申请数据库级 CREATE。
         // 标识符只能来自库表元数据,白名单校验后内插,杜绝拼接注入面
         var safeTable = Guard(table);
         var defs = string.Join(", ", columns.Select(c => $"{Guard(c.Name)} {c.PgType}"));

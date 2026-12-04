@@ -286,10 +286,7 @@ public sealed class MirrorIncrementalExecutor(
         var name = "staging." + MirrorSync.Guard("a_" + attemptId.ToString("N"));
         var defs = string.Join(", ", columns.Select(c => $"{MirrorSync.Guard(c.Name)} {MirrorSync.StagingPgType(c.PgType)}"));
         await using var conn = await database.OpenAsync(ct);
-        await using var cmd = new NpgsqlCommand($"""
-            CREATE SCHEMA IF NOT EXISTS staging;
-            CREATE TABLE IF NOT EXISTS {name} ({defs});
-            """, conn);
+        await using var cmd = new NpgsqlCommand($"CREATE TABLE IF NOT EXISTS {name} ({defs})", conn);
         await cmd.ExecuteNonQueryAsync(ct);
         return name;
     }
