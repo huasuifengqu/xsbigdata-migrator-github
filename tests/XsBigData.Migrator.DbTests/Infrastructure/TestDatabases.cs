@@ -161,6 +161,37 @@ public sealed class MySqlTestDatabase : IAsyncDisposable
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    /// <summary>建立旧控制日志样本表(列与老库 yw_c_control_log_tbl / yw_d_controller_tbl 对齐),供过渡 Relay 用例。</summary>
+    public async Task CreateLegacyControlTablesAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE `yw_d_controller_tbl` (
+                `ID`   bigint unsigned NOT NULL AUTO_INCREMENT,
+                `Name` varchar(64) NULL,
+                PRIMARY KEY (`ID`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+            CREATE TABLE `yw_c_control_log_tbl` (
+                `ID`            bigint unsigned NOT NULL AUTO_INCREMENT,
+                `Device_ID`     bigint unsigned NOT NULL,
+                `ActOrder`      varchar(32) NULL,
+                `ActParam`      text NULL,
+                `ActType`       varchar(8) NULL,
+                `ActEntity`     varchar(64) NULL,
+                `Company_ID`    bigint NULL,
+                `ExecuteResult` varchar(8) NULL DEFAULT '0',
+                `CreateTime`    datetime NULL,
+                `ExecuteTime`   datetime NULL,
+                `Memo`          varchar(64) NULL,
+                PRIMARY KEY (`ID`),
+                KEY `ix_device_memo` (`Device_ID`, `Memo`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """;
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     public async ValueTask DisposeAsync()
     {
         await using var conn = new MySqlConnection(adminBuilder.ConnectionString);
@@ -285,18 +316,23 @@ public static class TestSchema
 
             CREATE TABLE IF NOT EXISTS control_logs (
                 id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                device_id     bigint,
-                command       text,
-                memo          text,
-                create_time   timestamp without time zone,
+                device_id     integer NOT NULL,
+                act_order     text NOT NULL DEFAULT 'AC-OPEN',
+                act_param     text,
+                act_type      text NOT NULL DEFAULT '1',
+                execute_result text,
+                creator_id    integer,
+                create_time   timestamp without time zone NOT NULL DEFAULT now(),
+                legacy_log_id bigint,
                 dispatched_at timestamp without time zone,
-                executed_at   timestamp without time zone,
-                result        text
+                executed_at   timestamp without time zone
             );
 
             CREATE TABLE IF NOT EXISTS control_devices (
-                id         bigint PRIMARY KEY,
-                on_off     integer,
+                id         integer PRIMARY KEY,
+                legacy_id  bigint,
+                name       text,
+                on_off     boolean,
                 updated_at timestamp without time zone
             );
             """;

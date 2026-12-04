@@ -135,9 +135,9 @@ public static class SampleData
     {
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO control_logs (device_id, command, memo, create_time, dispatched_at)
-            VALUES ($1, 'open',  'XS-1001', now(), NULL),
-                   ($1, 'close', 'XS-1002', now(), NULL)
+            INSERT INTO control_logs (device_id, act_order, act_type, create_time)
+            VALUES ($1, 'AC-OPEN', '1', now()),
+                   ($1, 'AC-CLOSE', '1', now())
             """;
         cmd.Parameters.AddWithValue(deviceId);
         await cmd.ExecuteNonQueryAsync(ct);
