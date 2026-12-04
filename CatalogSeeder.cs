@@ -1,5 +1,4 @@
 using Microsoft.Extensions.Logging;
-using MySqlConnector;
 using Npgsql;
 
 namespace XsBigData.Migrator;
@@ -18,30 +17,39 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
     /// <summary>白名单 7 家老单位 ID(数据验证:名下地块 48 个恰合"原老系统 48 个基础地块",设备全部挂接于此)。</summary>
     public static readonly long[] BaseWhitelist = [11, 18, 24, 25, 26, 27, 28];
 
+    internal static readonly string[] SourceTables =
+    [
+        "yo_companyinfo_tbl", "yo_parcel_baseinfo_tbl", "yw_d_deviceclass_tbl", "yw_d_devicemodel_tbl",
+        "yw_d_commnication_tbl", "yw_d_videorecord_tbl", "yw_d_sensor_tbl", "yw_d_controller_tbl", "yw_d_camera_tbl",
+    ];
+
     public async Task SeedAsync(NpgsqlConnection pg, CancellationToken ct)
     {
+        await using var tx = await pg.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
         logger.LogInformation("== 台账种子:镜像中转 → 台账九表(幂等 upsert by legacy_id) ==");
-        foreach (var (name, sql) in BuildTransforms())
+        foreach (var step in BuildTransforms())
         {
             await using var cmd = pg.CreateCommand();
-            cmd.CommandText = sql;
+            cmd.Transaction = tx;
+            cmd.CommandText = step.Sql;
             cmd.CommandTimeout = 300;
-            if (sql.Contains("@whitelisted", StringComparison.Ordinal))
+            if (step.Sql.Contains("@whitelisted", StringComparison.Ordinal))
             {
                 cmd.Parameters.AddWithValue("whitelisted", BaseWhitelist);
             }
 
             var rows = await cmd.ExecuteNonQueryAsync(ct);
-            logger.LogInformation("{Step}: {Rows} 行", name, rows);
+            logger.LogInformation("{Step}: {Rows} 行", step.Name, rows);
         }
 
+        await tx.CommitAsync(ct);
         logger.LogInformation("种子完成(行数=处理行数,含幂等刷新,重跑安全)。DVR 密码未迁移,管理页重录。");
     }
 
-    private static (string Name, string Sql)[] BuildTransforms() =>
+    internal static SqlPublicationStep[] BuildTransforms() =>
     [
         // 基地:白名单 7 家,启用/禁用都导(禁用单位在管理页可见可再启),假删/测试单位不导
-        ("基地", """
+        new("基地", "bases", """
             INSERT INTO bases (name, address, contact, phone, brief_intro, state, sort_order, memo, create_time, legacy_id)
             SELECT c.name, c.address, c.contact, c.phone, c.briefintro, c.state = '1', COALESCE(CASE WHEN (c.orderbit)::text ~ '^-?[0-9]+$' THEN (c.orderbit)::text::int END, 0), c.memo,
                    COALESCE(c.createtime, now()), c.id
@@ -53,7 +61,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
             """),
 
         // 地块:仅白名单单位名下;usage/centerlot/centerlat 平移,经纬度脏值守卫转 double
-        ("地块", """
+        new("地块", "plots", """
             INSERT INTO plots (base_id, name, usage, acreage, center_lng, center_lat, is_monitor, state, sort_order, memo, create_time, legacy_id)
             SELECT b.id, p.bpname, p.usage, p.bpacreage,
                    CASE WHEN p.centerlot ~ '^-?\d+(\.\d+)?$' THEN p.centerlot::double precision END,
@@ -61,7 +69,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
                    p.ismonitor = '1', p.state = '1', COALESCE(CASE WHEN (p.orderbit)::text ~ '^-?[0-9]+$' THEN (p.orderbit)::text::int END, 0), p.memo, COALESCE(p.createtime, now()), p.id
             FROM legacy_mirror.yo_parcel_baseinfo_tbl p
             JOIN bases b ON b.legacy_id = p.company_id
-            WHERE p.state <> '9'
+            WHERE p.state <> '9' AND p.company_id = ANY(@whitelisted)
             ON CONFLICT (legacy_id) DO UPDATE SET base_id = EXCLUDED.base_id, name = EXCLUDED.name, usage = EXCLUDED.usage,
                 acreage = EXCLUDED.acreage, center_lng = EXCLUDED.center_lng, center_lat = EXCLUDED.center_lat,
                 is_monitor = EXCLUDED.is_monitor, state = EXCLUDED.state, sort_order = EXCLUDED.sort_order, memo = EXCLUDED.memo
@@ -69,7 +77,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
 
         // 设备类别:全量迁移(BI 分组统计依赖);重名行 rn>1 加老 ID 后缀消歧(device_classes.name 唯一);
         // 父引用先置空,下一步统一修复(两段式,同普查域"地理域父引用"模式)
-        ("设备类别", """
+        new("设备类别", "device_classes", """
             WITH disambiguated AS (
                 SELECT c.id, c.classname, c.dataunit, c.orderbit,
                        CASE WHEN row_number() OVER (PARTITION BY classname ORDER BY id) > 1
@@ -82,7 +90,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
                 sort_order = EXCLUDED.sort_order
             """),
 
-        ("设备类别父引用", """
+        new("设备类别父引用", "device_classes", """
             UPDATE device_classes c SET parent_id = p.id
             FROM legacy_mirror.yw_d_deviceclass_tbl m
             JOIN device_classes p ON p.legacy_id = m.class_parent_id
@@ -90,7 +98,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
             """),
 
         // 设备型号:全量迁移(含假删——老系统存在"型号假删但设备仍在用"的挂接,过滤会连坐丢设备,管理页可再清理)
-        ("设备型号", """
+        new("设备型号", "device_models", """
             INSERT INTO device_models (name, category, class_id, signal_type, formula, range_max, range_min, param_value,
                 data_unit, supplier, state, sort_order, memo, create_time, legacy_id)
             SELECT m.name, CASE WHEN (m.category)::text ~ '^-?[0-9]+$' THEN (m.category)::text::int END, dc.id, m.signaltype, m.formula, m.rangemax, m.rangemin, m.paramvalue,
@@ -105,7 +113,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
             """),
 
         // 通讯设备:挂基地(不可空,解析失败行不导);comm_state 运行态平移
-        ("通讯设备", """
+        new("通讯设备", "comm_devices", """
             INSERT INTO comm_devices (code, name, model_id, serial_number, code_address, interval, base_id, comm_state,
                 state, sort_order, memo, create_time, legacy_id)
             SELECT g.code, g.name, dm.id, g.serialnumber, g.codeaddress, CASE WHEN (g.interval)::text ~ '^-?[0-9]+$' THEN (g.interval)::text::int END, b.id, CASE WHEN (g.commstate)::text ~ '^-?[0-9]+$' THEN (g.commstate)::text::int END,
@@ -113,7 +121,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
             FROM legacy_mirror.yw_d_commnication_tbl g
             JOIN device_models dm ON dm.legacy_id = g.model_id
             JOIN bases b ON b.legacy_id = g.company_id
-            WHERE g.usingstate <> '9' AND g.code IS NOT NULL AND g.code <> ''
+            WHERE g.usingstate <> '9' AND g.code IS NOT NULL AND g.code <> '' AND g.company_id = ANY(@whitelisted)
             ON CONFLICT (legacy_id) DO UPDATE SET code = EXCLUDED.code, name = EXCLUDED.name, model_id = EXCLUDED.model_id,
                 serial_number = EXCLUDED.serial_number, code_address = EXCLUDED.code_address, interval = EXCLUDED.interval,
                 base_id = EXCLUDED.base_id, comm_state = EXCLUDED.comm_state, state = EXCLUDED.state,
@@ -121,7 +129,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
             """),
 
         // 硬盘录像机:挂基地;明文密码不迁(password_enc 留空,管理页重录)
-        ("硬盘录像机", """
+        new("硬盘录像机", "dvrs", """
             INSERT INTO dvrs (name, model_id, domain_ip, signal_type, username, channel_count, http_port, https_port,
                 rtsp_port, server_port, plat_type, init_channel_no, base_id, state, sort_order, memo, create_time, legacy_id)
             SELECT v.name, dm.id, v.domainip, v.signaltype, v.username, CASE WHEN (v.passnumber)::text ~ '^-?[0-9]+$' THEN (v.passnumber)::text::int END, CASE WHEN (v.httpport)::text ~ '^-?[0-9]+$' THEN (v.httpport)::text::int END, CASE WHEN (v.httpsport)::text ~ '^-?[0-9]+$' THEN (v.httpsport)::text::int END,
@@ -130,7 +138,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
             FROM legacy_mirror.yw_d_videorecord_tbl v
             JOIN device_models dm ON dm.legacy_id = v.model_id
             JOIN bases b ON b.legacy_id = v.company_id
-            WHERE v.state <> '9'
+            WHERE v.state <> '9' AND v.company_id = ANY(@whitelisted)
             ON CONFLICT (legacy_id) DO UPDATE SET name = EXCLUDED.name, model_id = EXCLUDED.model_id,
                 domain_ip = EXCLUDED.domain_ip, signal_type = EXCLUDED.signal_type, username = EXCLUDED.username,
                 channel_count = EXCLUDED.channel_count, http_port = EXCLUDED.http_port, https_port = EXCLUDED.https_port,
@@ -140,7 +148,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
             """),
 
         // 传感器:挂地块(可空)/通讯设备(可空);编号重复组取最小 ID 行;在线状态平移
-        ("传感器", """
+        new("传感器", "sensors", """
             WITH dedup AS (
                 SELECT s.*, row_number() OVER (PARTITION BY lower(code) ORDER BY id) AS rn
                 FROM legacy_mirror.yw_d_sensor_tbl s)
@@ -161,7 +169,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
             """),
 
         // 控制器:同传感器模型(编号重复组取最小 ID 行);OnOff '1'=开其余=关(运行态平移)
-        ("控制器", """
+        new("控制器", "control_devices", """
             WITH dedup AS (
                 SELECT c.*, row_number() OVER (PARTITION BY lower(code) ORDER BY id) AS rn
                 FROM legacy_mirror.yw_d_controller_tbl c)
@@ -183,7 +191,7 @@ public sealed class CatalogSeeder(ILogger<CatalogSeeder> logger)
             """),
 
         // 摄像机:挂地块(可空)+DVR(可空);usingstate NULL 行按未启用不导
-        ("摄像机", """
+        new("摄像机", "cameras", """
             INSERT INTO cameras (name, model_id, dvr_id, channel_no, video_url, plot_id, device_number, state,
                 sort_order, memo, create_time, legacy_id)
             SELECT k.name, dm.id, dv.id, k.passnumber::int, k.videourl, pl.id, k.devicenumber, k.usingstate = '1',
