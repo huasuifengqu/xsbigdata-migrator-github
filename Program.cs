@@ -71,10 +71,13 @@ if (verb is not null and not "daemon")
 
         // 审查 N-12(2026-09-09):CLI 与服务模式共用 AddMigratorCore 装配单源,不再各写一套;
         // ValidateScopes/ValidateOnBuild 使装配缺失/循环在 CLI 启动期硬失败
-        await using var cliServices = new ServiceCollection()
-            .AddLogging(b => b.AddSimpleConsole(o => o.SingleLine = true))
-            .AddMigratorCore(config)
-            .BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+        var cliBuilder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+        cliBuilder.Services.AddLogging(b => b.AddSimpleConsole(o => o.SingleLine = true));
+        cliBuilder.Services.AddMigratorCore(config);
+        cliBuilder.ConfigureContainer(new DefaultServiceProviderFactory(
+            new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true }));
+        using var cliHost = cliBuilder.Build();
+        var cliServices = cliHost.Services;
         MigratorStartup.WireCrossProcessContracts(cliServices);
 
         // P-3:固定 schema 只在 CLI 动词开始时引导一次,不再在各动词/管道入口重复执行

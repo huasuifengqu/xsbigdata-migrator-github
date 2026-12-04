@@ -81,7 +81,7 @@ public static class LegacyCatalog
         {
             var (autoInc, pk) = keys.TryGetValue(kv.Key, out var found) ? found : (null, new List<string>());
             return new LegacyTableInfo(kv.Key, kv.Value.Rows, kv.Value.Size, autoInc, pk);
-        }).OrderByDescending(t => t.Rows)];
+        }).OrderByDescending(t => t.Rows).ThenBy(t => t.Name, StringComparer.Ordinal)];
     }
 
     /// <summary>渲染表清单到控制台:序号、表名、行数、MB、主键、增量能力、是否已选。</summary>

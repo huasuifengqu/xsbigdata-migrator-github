@@ -2,8 +2,13 @@ using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Hosting;
+using MySqlConnector;
 using XsBigData.Contracts.Control;
+using XsBigData.Migrator;
 using XsBigData.Migrator.Control;
+using XsBigData.Migrator.Cli;
+using XsBigData.Migrator.Security;
 
 // S1-02/S1-11 运维 CLI:与 Web 共用同一套应用命令;run 默认等待终态并保留原请求编号。
 var configuration = new ConfigurationBuilder()
@@ -12,20 +17,49 @@ var configuration = new ConfigurationBuilder()
     .AddEnvironmentVariables()
     .Build();
 
-await using var provider = new ServiceCollection()
-    .AddLogging(b => b.AddSimpleConsole(o => o.SingleLine = true))
-    .AddControlCore(configuration)
-    .BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
+CliArguments input;
+try
+{
+    input = CliArguments.Parse(args);
+}
+catch (ArgumentException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    return 1;
+}
+
+var command = input.Command;
+var flags = input.Flags;
+var positionals = input.Targets;
+var selectAction = positionals.FirstOrDefault() ?? "show";
+var readOnly = command is "list" or "requests" or "result" or "snapshot-result" or "cdc-status" || (command == "select" && selectAction == "show");
+var writes = command is "cdc" or "run" or "cancel" or "history" or "map" or "seed-catalog" or "replay-quarantine" or "census"
+    || (command == "select" && selectAction is "add" or "remove");
+
+var roleConnection = readOnly ? configuration["Control:Cli:QueryConnectionString"]
+    : writes ? configuration["Control:Cli:WriteConnectionString"] : null;
+if (!string.IsNullOrWhiteSpace(roleConnection))
+{
+    configuration["Control:ConnectionString"] = roleConnection;
+}
+
+var cliBuilder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+cliBuilder.Services.AddLogging(b => b.AddSimpleConsole(o => o.SingleLine = true)
+    .AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace));
+cliBuilder.Services.AddControlCore(configuration);
+cliBuilder.ConfigureContainer(new DefaultServiceProviderFactory(
+    new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true }));
+using var host = cliBuilder.Build();
+var provider = host.Services;
 
 var db = provider.GetRequiredService<ControlDatabase>();
 var requests = provider.GetRequiredService<RequestService>();
 var importer = provider.GetRequiredService<LegacyImportService>();
-
-var command = args.FirstOrDefault(a => !a.StartsWith('-')) ?? "help";
-var flags = ParseFlags(args);
-var positionals = Positionals(args, command);
-var actor = new ActorContext(flags.GetValueOrDefault("--actor")
-    ?? Environment.GetEnvironmentVariable("XSBIGDATA_ACTOR") ?? "cli", ActorRole.Operator);
+var jobs = provider.GetRequiredService<JobConfigurationService>();
+var actor = new ActorContext(configuration["Control:Cli:Actor"]
+    ?? flags.GetValueOrDefault("--actor") ?? Environment.GetEnvironmentVariable("XSBIGDATA_ACTOR") ?? "cli",
+    writes ? ActorRole.Operator : ActorRole.Viewer);
+var submissions = new SubmissionCommands(requests, jobs, actor, input);
 
 try
 {
@@ -36,11 +70,18 @@ try
         "import-legacy" => await ImportLegacyAsync(),
         "confirm-legacy-stop" => await ConfirmLegacyStopAsync(),
         "export-control" => await ExportControlAsync(),
-        "run" => await RunAsync(),
-        "result" => await ResultAsync(),
+        "cdc" or "run" or "map" or "history" or "seed-catalog" or "replay-quarantine" or "census" => await submissions.SubmitAsync(),
+        "result" => await submissions.ResultAsync(ParseRequestId()),
+        "snapshot-result" => await ReadSnapshotAsync(),
+        "cdc-status" => await ReadCdcAsync(),
         "cancel" => await CancelAsync(),
-        "list" => await ListAsync(),
-        _ => Unknown(command),
+        "list" when flags.ContainsKey("--limit") && !flags.ContainsKey("--db") => await ListRequestsAsync(),
+        "list" => await ListSourceAsync(),
+        "requests" => await ListRequestsAsync(),
+        "select" when selectAction == "show" => await ShowSelectionAsync(),
+        "select" when selectAction is "add" or "remove" => await ChangeSelectionAsync(selectAction),
+        "select" => UnknownSelection(selectAction),
+        _ => Help(),
     };
 }
 catch (ControlException ex)
@@ -56,7 +97,7 @@ catch (ControlException ex)
 }
 catch (Exception ex)
 {
-    Console.Error.WriteLine(JsonSerializer.Serialize(new ControlProblem("error", ex.Message), ControlContract.Json));
+    Console.Error.WriteLine(JsonSerializer.Serialize(new ControlProblem("error", ExceptionRedactor.Redact(ex.Message)), ControlContract.Json));
     return 1;
 }
 
@@ -69,11 +110,23 @@ int Help()
                                           导入旧账号/审计/作业/水位/旧运行(幂等)
           confirm-legacy-stop             确认旧写入方退出,legacy-running → interrupted
           export-control --out <路径>     导出切换后配置/用户/待执行请求摘要(无凭据)
-          run <作业键> [--key K] [--mode M] [--limit N] [--no-wait] [--wait 秒]
-                                          提交并默认等待终态;输出请求编号
+          run [<表或管道> ...] [--key K] [--mode M] [--no-wait] [--wait 秒] [--json]
+                                          按输入顺序提交，缺省使用已选作业
+          map | history [--limit N] | seed-catalog | replay-quarantine | census
+                                          提交并默认等待终态
+          run <表> --mode reconcile --from-id N --to-id N
+                                          核对键区间并补齐目标缺行
           result <请求号>                 按原编号查询尝试/批次/结果
+          snapshot-result <批次号>        查看快照或补读的依赖与分段对账
+          cdc <表名> [<表名> ...] [--every 30s] [--new-source-epoch]
+                                          提交同一 MySQL 源事务的多表镜像
+          cdc-status [<作业键>]           查看实际策略、位点和积压
           cancel <请求号>                 取消排队或请求批次边界取消
-          list [--limit N]                最近请求
+          list [--db <库名>]               老库表目录
+          select show                     当前作业清单
+          select add <表或序号>[,...] [--every 30m] [--mode auto|full|incremental] [--new-source-epoch]
+          select remove <表或序号>[,...]   移出清单并保留历史
+          requests [--limit N]            最近请求
         连接:ConnectionStrings__Default / Control__LegacyMySqlConnectionString
         """);
     return 0;
@@ -116,57 +169,19 @@ async Task<int> ExportControlAsync()
     return 0;
 }
 
-async Task<int> RunAsync()
+async Task<int> ReadCdcAsync()
 {
-    var jobKey = positionals.FirstOrDefault()
-        ?? throw new ControlException(ControlErrors.Invalid, "缺少作业键:run <作业键>");
-    var key = flags.GetValueOrDefault("--key") ?? $"cli-{Guid.NewGuid():N}";
-    long? limit = flags.TryGetValue("--limit", out var raw) && long.TryParse(raw, out var parsed) ? parsed : null;
-    var accepted = await requests.SubmitAsync(actor, new SubmitRequest(
-        jobKey, key,
-        Mode: flags.GetValueOrDefault("--mode"),
-        Limit: limit), TriggerSource.Cli);
-    Console.WriteLine(JsonSerializer.Serialize(accepted, ControlContract.Json));
-    if (flags.ContainsKey("--no-wait"))
-    {
-        return 0;
-    }
-
-    var waitSeconds = flags.TryGetValue("--wait", out var waitRaw) && int.TryParse(waitRaw, out var wait) ? wait : 300;
-    var deadline = DateTime.UtcNow.AddSeconds(waitSeconds);
-    while (DateTime.UtcNow < deadline)
-    {
-        var view = await requests.GetAsync(accepted.RequestId);
-        if (view is null)
-        {
-            return 4;
-        }
-
-        if (view.Status is "succeeded" or "failed" or "canceled")
-        {
-            Console.WriteLine(JsonSerializer.Serialize(view, ControlContract.Json));
-            return view.Status == "succeeded" ? 0 : 1;
-        }
-
-        await Task.Delay(500);
-    }
-
-    Console.Error.WriteLine(JsonSerializer.Serialize(new ControlProblem(
-        "wait-timeout", $"等待超时,请求仍可通过 result {accepted.RequestId} 查询"), ControlContract.Json));
-    return 3;
+    Console.WriteLine(await new MirrorCdcReports(db).GetAsync(positionals.FirstOrDefault()));
+    return 0;
 }
 
-async Task<int> ResultAsync()
+async Task<int> ReadSnapshotAsync()
 {
     var id = ParseRequestId();
-    var view = await requests.GetAsync(id);
-    if (view is null)
-    {
-        throw new ControlException(ControlErrors.NotFound, $"请求不存在:{id}");
-    }
-
-    Console.WriteLine(JsonSerializer.Serialize(view, ControlContract.Json));
-    return view.Status switch { "succeeded" => 0, "failed" => 1, "canceled" => 1, _ => 3 };
+    var report = await new MirrorSnapshotReports(db).GetAsync(id)
+        ?? throw new ControlException(ControlErrors.NotFound, $"找不到已提交的快照批次:{id:D}");
+    Console.WriteLine(report);
+    return 0;
 }
 
 async Task<int> CancelAsync()
@@ -176,7 +191,97 @@ async Task<int> CancelAsync()
     return 0;
 }
 
-async Task<int> ListAsync()
+async Task<int> ListSourceAsync()
+{
+    var (databaseName, primaryDatabase, tables) = await ReadSourceAsync(flags.GetValueOrDefault("--db"));
+    var selected = string.Equals(databaseName, primaryDatabase, StringComparison.Ordinal)
+        ? (await jobs.ListAsync()).Where(job => job.Kind == "mirror" && job.SourceTable is not null)
+            .Select(job => job.SourceTable!).ToHashSet(StringComparer.Ordinal)
+        : new HashSet<string>(StringComparer.Ordinal);
+    Console.WriteLine($"\n老库 {databaseName} 表清单(共 {tables.Count} 张):\n");
+    LegacyCatalog.Print(tables, selected);
+    return 0;
+}
+
+async Task<(string Database, string PrimaryDatabase, List<LegacyTableInfo> Tables)> ReadSourceAsync(string? databaseOverride)
+{
+    var options = provider.GetRequiredService<ControlOptions>();
+    if (string.IsNullOrWhiteSpace(options.LegacyMySqlConnectionString))
+    {
+        throw new ControlException(ControlErrors.Invalid, "缺少 MySQL 源目录连接串");
+    }
+
+    var connection = new MySqlConnectionStringBuilder(options.LegacyMySqlConnectionString);
+    var primaryDatabase = string.IsNullOrEmpty(connection.Database) ? options.LegacySensorDatabase : connection.Database;
+    var database = databaseOverride ?? primaryDatabase;
+    if (string.IsNullOrWhiteSpace(database))
+    {
+        throw new ControlException(ControlErrors.Invalid, "请指定源库名: list --db <库名>");
+    }
+
+    await using var mysql = new MySqlConnection(connection.ConnectionString);
+    await mysql.OpenAsync();
+    return (database, primaryDatabase, await LegacyCatalog.ListTablesAsync(mysql, database));
+}
+
+async Task<int> ChangeSelectionAsync(string action)
+{
+    var targets = positionals.Skip(1)
+        .SelectMany(token => token.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToArray();
+    if (targets.Length == 0)
+    {
+        Console.Error.WriteLine("缺少表名或序号:select add <序号或表名(逗号分隔)> [--every 30m]");
+        return 1;
+    }
+
+    var selected = action == "add";
+    var every = selected ? flags.GetValueOrDefault("--every") : null;
+    var interval = every is null ? (int?)null : checked((int)Math.Max(1, SyncJobConfig.ParseEvery(every).TotalSeconds));
+    var mode = flags.GetValueOrDefault("--mode") ?? "auto";
+    if (mode is not ("auto" or "full" or "incremental"))
+    {
+        mode = "auto";
+    }
+
+    var catalogTargets = targets.Where(target => !SubmissionCommands.IsBuiltIn(target)).ToArray();
+    var tables = CliNameResolver.NeedsCatalog(catalogTargets) ? (await ReadSourceAsync(null)).Tables : null;
+    var spelling = CliNameResolver.Resolve(catalogTargets, tables);
+    var index = 0;
+    var names = targets.Select(target => SubmissionCommands.IsBuiltIn(target) ? target : spelling[index++]).ToArray();
+    var definitions = names.Select(name => SubmissionCommands.Definition(name, mode, interval)).ToArray();
+    for (var i = 0; i < definitions.Length; i++)
+    {
+        var changed = await jobs.SetSelectionAsync(actor, definitions[i], selected, interval, flags.ContainsKey("--new-source-epoch"));
+        var name = names[i];
+        Console.WriteLine(selected ? $"  + {name} 周期 {every ?? "(仅手动)"} 模式 {mode}"
+            : changed ? $"  - {name}" : $"  = {name}(作业库中不存在,忽略)");
+    }
+
+    Console.WriteLine("已写入作业库(PostgreSQL):daemon 与网页「作业配置」页即时同源可见");
+    return 0;
+}
+
+async Task<int> ShowSelectionAsync()
+{
+    var selected = await jobs.ListAsync();
+    if (selected.Count == 0)
+    {
+        Console.WriteLine("作业库为空。用法:select add <序号或表名> [--every 30m] [--mode auto]");
+        return 0;
+    }
+
+    foreach (var job in selected)
+    {
+        var every = job.Enabled ? $"{job.IntervalSeconds}s" : "(仅手动)";
+        var table = job.Kind == "sensor-pipeline" ? job.JobKey : job.SourceTable ?? job.JobKey;
+        Console.WriteLine($"  {table,-40} 周期 {every,-12} 模式 {job.Mode}{(job.Enabled ? "" : "  [停用]")}");
+    }
+
+    Console.WriteLine($"\n  共 {selected.Count} 条(真源:PostgreSQL 控制作业库)");
+    return 0;
+}
+
+async Task<int> ListRequestsAsync()
 {
     var limit = flags.TryGetValue("--limit", out var raw) && int.TryParse(raw, out var parsed) ? parsed : 50;
     var items = await requests.ListRecentAsync(limit);
@@ -188,54 +293,8 @@ Guid ParseRequestId() => Guid.TryParse(positionals.FirstOrDefault(), out var id)
     ? id
     : throw new ControlException(ControlErrors.Invalid, "缺少或非法的请求编号");
 
-static int Unknown(string command)
+static int UnknownSelection(string command)
 {
-    Console.Error.WriteLine($"未知命令:{command}(运行 help 查看用法)");
-    return 2;
-}
-
-static Dictionary<string, string> ParseFlags(string[] args)
-{
-    var flags = new Dictionary<string, string>(StringComparer.Ordinal);
-    for (var i = 0; i < args.Length; i++)
-    {
-        if (!args[i].StartsWith("--", StringComparison.Ordinal))
-        {
-            continue;
-        }
-
-        if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
-        {
-            flags[args[i]] = args[i + 1];
-            i++;
-        }
-        else
-        {
-            flags[args[i]] = "true";
-        }
-    }
-
-    return flags;
-}
-
-static List<string> Positionals(string[] args, string command)
-{
-    var after = args.SkipWhile(a => a != command).Skip(1).ToList();
-    var result = new List<string>();
-    for (var i = 0; i < after.Count; i++)
-    {
-        if (after[i].StartsWith("--", StringComparison.Ordinal))
-        {
-            if (i + 1 < after.Count && !after[i + 1].StartsWith("--", StringComparison.Ordinal))
-            {
-                i++;
-            }
-
-            continue;
-        }
-
-        result.Add(after[i]);
-    }
-
-    return result;
+    Console.Error.WriteLine($"未知子命令:{command}(支持 show / add / remove)");
+    return 1;
 }
