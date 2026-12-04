@@ -44,8 +44,8 @@ public sealed class ControlPlaneTests
             await using var cmd = new NpgsqlCommand("SELECT count(*), max(version) FROM control.schema_migration", conn);
             await using var reader = await cmd.ExecuteReaderAsync();
             await reader.ReadAsync();
-            Assert.Equal(12, reader.GetInt32(0));
-            Assert.Equal(12, reader.GetInt32(1));
+            Assert.Equal(13, reader.GetInt32(0));
+            Assert.Equal(13, reader.GetInt32(1));
         }
     }
 
@@ -65,7 +65,7 @@ public sealed class ControlPlaneTests
             await using var update = new NpgsqlCommand("UPDATE control.schema_migration SET checksum = $1 WHERE version = 1", conn);
             update.Parameters.AddWithValue(oldChecksum);
             await update.ExecuteNonQueryAsync();
-            Assert.Equal(12, await db.MigrateAsync());
+            Assert.Equal(13, await db.MigrateAsync());
 
             update.Parameters[0].Value = new string('0', oldChecksum.Length);
             await update.ExecuteNonQueryAsync();

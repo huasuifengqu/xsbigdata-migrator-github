@@ -97,6 +97,49 @@ public static class MigratorMetrics
 
     public static void RecordRelayHeartbeat() => RelayHeartbeat.Add(1);
 
+    // ---- S4-02 阀门派发/回执观测 -------------------------------------------------
+    private static readonly Counter<long> ValveDispatch =
+        Meter.CreateCounter<long>("xsbigdata.migrator.valve.dispatch", "{command}", "阀门派发尝试(按模式与结果)");
+
+    private static readonly Histogram<double> ValveReceiptLatency =
+        Meter.CreateHistogram<double>("xsbigdata.migrator.valve.receipt.latency", unit: "s", description: "派发到回执的延迟");
+
+    private sealed record ValveMeasurements(Measurement<long>[] States, Measurement<double>[] Ages);
+    private static ValveMeasurements valveMeasurements = new([], []);
+
+    private static readonly ObservableGauge<long> ValveStates = Meter.CreateObservableGauge(
+        "xsbigdata.migrator.valve.intents", () => Volatile.Read(ref valveMeasurements).States, "{intent}",
+        "阀门派发意图数(按状态)");
+
+    private static readonly ObservableGauge<double> ValveAge = Meter.CreateObservableGauge(
+        "xsbigdata.migrator.valve.oldest.age", () => Volatile.Read(ref valveMeasurements).Ages, "s",
+        "最老未确认阀门命令与平均回执延迟");
+
+    /// <summary>派发尝试打点(mode=idempotent/conservative;result=sent/hold/retry)。</summary>
+    public static void RecordValveDispatch(string mode, string result) =>
+        ValveDispatch.Add(1,
+            new KeyValuePair<string, object?>("valve.mode", mode is "idempotent" or "conservative" ? mode : "other"),
+            new KeyValuePair<string, object?>("valve.result", result is "sent" or "hold" or "retry" ? result : "other"));
+
+    /// <summary>回执延迟打点(秒)。</summary>
+    public static void RecordValveReceipt(double seconds) => ValveReceiptLatency.Record(seconds);
+
+    /// <summary>每轮刷新意图状态快照(待处理/待核对/已确认/失败)与最老命令/回执延迟。</summary>
+    public static void RecordValveSnapshot(
+        long pending, long unverified, long confirmed, long failed, double oldestSeconds, double receiptLatencySeconds)
+    {
+        var states = new[]
+        {
+            new Measurement<long>(pending, new KeyValuePair<string, object?>("valve.state", "pending")),
+            new Measurement<long>(unverified, new KeyValuePair<string, object?>("valve.state", "unverified")),
+            new Measurement<long>(confirmed, new KeyValuePair<string, object?>("valve.state", "confirmed")),
+            new Measurement<long>(failed, new KeyValuePair<string, object?>("valve.state", "failed")),
+        };
+        Volatile.Write(ref valveMeasurements, new ValveMeasurements(states,
+            [new Measurement<double>(oldestSeconds, new KeyValuePair<string, object?>("valve.metric", "oldest")),
+             new Measurement<double>(receiptLatencySeconds, new KeyValuePair<string, object?>("valve.metric", "latency"))]));
+    }
+
     public static void RecordHealthSnapshot(IEnumerable<(string Kind, string State, double? QueueAgeSeconds)> jobs)
     {
         var groups = jobs.GroupBy(row => Kind(row.Kind)).ToArray();

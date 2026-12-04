@@ -192,6 +192,26 @@ public sealed class MySqlTestDatabase : IAsyncDisposable
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    /// <summary>S4-02 幂等收件表(与 deploy/sql/valve-legacy-receipt.sql 同构)。</summary>
+    public async Task CreateValveReceiptTableAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE `xs_valve_receipt` (
+                `memo`           varchar(64)  NOT NULL,
+                `control_log_id` bigint       NOT NULL,
+                `legacy_log_id`  bigint unsigned NULL,
+                `device_id`      bigint unsigned NULL,
+                `payload_hash`   varchar(64)  NOT NULL,
+                `created_at`     datetime     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (`memo`),
+                UNIQUE KEY `ux_valve_receipt_legacy_log` (`legacy_log_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """;
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     public async ValueTask DisposeAsync()
     {
         await using var conn = new MySqlConnection(adminBuilder.ConnectionString);
@@ -325,7 +345,15 @@ public static class TestSchema
                 create_time   timestamp without time zone NOT NULL DEFAULT now(),
                 legacy_log_id bigint,
                 dispatched_at timestamp without time zone,
-                executed_at   timestamp without time zone
+                executed_at   timestamp without time zone,
+                dispatching_at timestamp without time zone,
+                dispatch_hold_reason text,
+                superseded_at timestamp without time zone,
+                superseded_by bigint,
+                supersede_reason text,
+                reconciled_by integer,
+                reconciled_at timestamp without time zone,
+                reconcile_basis text
             );
 
             CREATE TABLE IF NOT EXISTS control_devices (

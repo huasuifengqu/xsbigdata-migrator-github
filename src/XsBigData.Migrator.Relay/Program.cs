@@ -1,34 +1,25 @@
 using Microsoft.Extensions.Hosting;
 using XsBigData.Migrator.Control;
+using XsBigData.Migrator.Control.Valve;
 using XsBigData.Migrator.Infrastructure;
 
-// S1-02 Relay 独立宿主:独立身份/连接池/心跳;阶段 1 只提供可启动的空队列路径,
-// 设备派发与回执协议由 S4-02 接入。
+// S1-02 Relay 独立宿主:独立身份/连接池/心跳;S4-02 接入阀门派发与回执协议。
+// 是否真正派发由 Control:Valve:Enabled 决定(默认关闭,切窗前只上报心跳)。
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddControlCore(builder.Configuration);
 MigratorMetrics.AddControlMetrics(builder.Services, builder.Configuration, "xsbigdata-migrator-relay");
-builder.Services.AddHostedService<RelayLoop>();
-await builder.Build().RunAsync();
+builder.Services.AddHostedService<ValveCommandRelay>();
+var app = builder.Build();
 
-internal sealed class RelayLoop(ControlOptions options, ControlDatabase database, WorkerLease lease)
-    : BackgroundService
+var options = app.Services.GetRequiredService<ControlOptions>();
+var database = app.Services.GetRequiredService<ControlDatabase>();
+if (options.MigrateOnStart)
 {
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        if (options.MigrateOnStart)
-        {
-            await database.MigrateAsync(stoppingToken);
-        }
-        else
-        {
-            await database.VerifyVersionAsync(3, stoppingToken);
-        }
-
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            await lease.HeartbeatAsync("relay", stoppingToken);
-            MigratorMetrics.RecordRelayHeartbeat();
-            await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
-        }
-    }
+    await database.MigrateAsync();
 }
+else
+{
+    await database.VerifyVersionAsync(JobHealthService.RequiredSchemaVersion);
+}
+
+await app.RunAsync();

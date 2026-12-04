@@ -12,6 +12,8 @@ GRANT SELECT ON kyzhty_xs.* TO 'xsb_etl_ro'@'%';
 CREATE USER IF NOT EXISTS 'xsb_legacy_relay'@'%' IDENTIFIED BY '<legacy-relay-password>';
 GRANT SELECT, INSERT, UPDATE ON kyzhty_new.yw_c_control_log_tbl TO 'xsb_legacy_relay'@'%';
 GRANT SELECT ON kyzhty_new.yw_d_controller_tbl TO 'xsb_legacy_relay'@'%';
+-- S4-02 幂等收件表:先按 deploy/sql/valve-legacy-receipt.sql 建表再由维护方授权。
+GRANT SELECT, INSERT, UPDATE ON kyzhty_new.xs_valve_receipt TO 'xsb_legacy_relay'@'%';
 
 -- 3) 复核(应为 0 行写权限):
 -- SELECT TABLE_SCHEMA, TABLE_NAME, PRIVILEGE_TYPE

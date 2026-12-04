@@ -97,10 +97,25 @@ REVOKE INSERT, UPDATE, DELETE ON control.batch_commit FROM migrator_worker;
 GRANT EXECUTE ON FUNCTION control.begin_batch(uuid, uuid) TO migrator_worker;
 GRANT EXECUTE ON FUNCTION control.finish_batch(uuid, uuid, bigint, bigint, bigint, bigint, bigint, bigint, text) TO migrator_worker;
 
--- Relay(S2-08):独立身份只上报心跳和读取兼容版本;设备命令协议由 S4-02 扩展。
+-- Relay(S2-08/S4-02):心跳、兼容版本校验、阀门派发意图与回执。
 GRANT SELECT ON control.schema_migration TO migrator_relay;
 GRANT SELECT ON control.worker_instance TO migrator_relay;
 GRANT INSERT, UPDATE ON control.worker_instance TO migrator_relay;
+GRANT SELECT, INSERT ON control.valve_dispatch_intent TO migrator_relay;
+GRANT UPDATE (state, send_token, token_consumed_at, legacy_log_id, sent_at, confirmed_at,
+              receipt_seen_at, hold_reason, attempts, last_error, updated_at)
+    ON control.valve_dispatch_intent TO migrator_relay;
+GRANT USAGE ON SEQUENCE control.valve_dispatch_intent_intent_id_seq TO migrator_relay;
+GRANT EXECUTE ON FUNCTION control.claim_valve_send(bigint),
+    control.finish_valve_dispatch(bigint, uuid, bigint),
+    control.hold_valve_intent(bigint, text),
+    control.complete_valve_receipt(bigint, bigint, text, timestamptz),
+    control.sweep_valve_timeouts(integer),
+    control.valve_relay_stats() TO migrator_relay;
+GRANT SELECT ON control.valve_dispatch_intent TO migrator_query, migrator_web, migrator_cli;
+-- Relay 需要读写主系统命令表(仅这些列由函数与派发标记使用)
+GRANT SELECT, UPDATE ON public.control_logs TO migrator_relay;
+GRANT SELECT, UPDATE ON public.control_devices TO migrator_relay;
 
 REVOKE SELECT ON control.app_user FROM migrator_worker, migrator_relay, migrator_query;
 

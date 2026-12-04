@@ -46,6 +46,12 @@ public static class ControlServiceCollectionExtensions
             PartitionApiKey = config["Control:PartitionApiKey"] ?? string.Empty,
             HealthProbeTimeoutSeconds = Math.Clamp(config.GetValue("Control:Health:ProbeTimeoutSeconds", 5), 1, 30),
             HealthPollSeconds = Math.Clamp(config.GetValue("Control:Health:PollSeconds", 30), 10, 3600),
+            ValveRelayEnabled = config.GetValue("Control:Valve:Enabled", false),
+            ValveRelayMode = config["Control:Valve:Mode"] ?? "auto",
+            ValvePollInterval = TimeSpan.FromSeconds(Math.Clamp(config.GetValue("Control:Valve:PollSeconds", 5), 1, 300)),
+            ValveReceiptTimeout = TimeSpan.FromSeconds(Math.Clamp(config.GetValue("Control:Valve:ReceiptTimeoutSeconds", 120), 5, 86_400)),
+            ValveBatchSize = Math.Clamp(config.GetValue("Control:Valve:BatchSize", 20), 1, 200),
+            ValveMaxAttempts = Math.Clamp(config.GetValue("Control:Valve:MaxAttempts", 5), 1, 50),
             ExpectedUpdateSeconds = expectedUpdates,
         };
 
@@ -70,6 +76,7 @@ public static class ControlServiceCollectionExtensions
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<JobHealthService>();
         services.AddSingleton<JobHealthAlerts>();
+        services.AddSingleton<Valve.ValveCommandRelayStore>();
         return services;
     }
 }

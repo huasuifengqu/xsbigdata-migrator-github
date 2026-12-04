@@ -9,4 +9,5 @@
   <Project Path="XsBigData.Migrator.Tests/XsBigData.Migrator.Tests.csproj" />
   <Project Path="tests/XsBigData.Migrator.DbTests/XsBigData.Migrator.DbTests.csproj" />
   <Project Path="tests/XsBigData.Migrator.TestWorker/XsBigData.Migrator.TestWorker.csproj" />
+  <Project Path="tests/XsBigData.Migrator.ValveSim/XsBigData.Migrator.ValveSim.csproj" />
 </Solution>

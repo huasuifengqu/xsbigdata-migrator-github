@@ -59,6 +59,25 @@ public sealed record ControlOptions
 
     public int HealthPollSeconds { get; init; } = 30;
 
+    /// <summary>是否启用阀门派发(默认关闭;S4-03 演练与 S4-04 生产切换时显式开启)。</summary>
+    public bool ValveRelayEnabled { get; init; }
+
+    /// <summary>
+    /// 阀门派发模式(S4-02):auto=老库存在唯一收件表时用幂等路径,否则保守路径;
+    /// idempotent=强制幂等(缺收件表则挂起);conservative=外部写前消费唯一发送资格,结果不明只能核对。
+    /// </summary>
+    public string ValveRelayMode { get; init; } = "auto";
+
+    public TimeSpan ValvePollInterval { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>派发/回执超时窗口:超窗仍无定论即转待核对并挂起设备。</summary>
+    public TimeSpan ValveReceiptTimeout { get; init; } = TimeSpan.FromMinutes(2);
+
+    public int ValveBatchSize { get; init; } = 20;
+
+    /// <summary>幂等路径同一命令的最大重试次数;超过后转待核对(不再自动重发)。</summary>
+    public int ValveMaxAttempts { get; init; } = 5;
+
     public IReadOnlyDictionary<string, int> ExpectedUpdateSeconds { get; init; } =
         new Dictionary<string, int>(StringComparer.Ordinal) { ["$sensorReadings"] = 1800 };
 
