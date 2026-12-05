@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
@@ -58,17 +59,42 @@ public sealed class LegacyImportService(ControlDatabase database, ControlStore s
         return conflicts;
     }
 
-    public async Task<ImportReport> ImportAsync(
+    public Task<ImportReport> ImportAsync(
         string sqlitePath,
         IReadOnlyCollection<string>? knownLegacyTables = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        ImportAsync(sqlitePath, knownLegacyTables, null, ct);
+
+    public Task<ImportReport> ImportFrozenAsync(string sqlitePath, IReadOnlyCollection<string>? knownLegacyTables,
+        CutoverFence fence, CancellationToken ct = default) =>
+        ImportAsync(sqlitePath, knownLegacyTables, fence, ct);
+
+    private async Task<ImportReport> ImportAsync(string sqlitePath, IReadOnlyCollection<string>? knownLegacyTables,
+        CutoverFence? fence, CancellationToken ct)
     {
+        var sqliteConnection = new SqliteConnectionStringBuilder
+        {
+            DataSource = sqlitePath, Mode = SqliteOpenMode.ReadOnly, Pooling = false,
+        };
         var sqliteOptions = new DbContextOptionsBuilder<MigratorDbContext>()
-            .UseSqlite($"Data Source={sqlitePath}")
+            .UseSqlite(sqliteConnection.ConnectionString)
             .Options;
         await using var sqlite = new MigratorDbContext(sqliteOptions);
         await using var conn = await database.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
+        if (fence is not null)
+        {
+            await EtlCutoverService.VerifyFenceAsync(conn, tx, fence, ct);
+            await using var check = new NpgsqlCommand("""
+                SELECT EXISTS (SELECT FROM control.job) OR EXISTS (SELECT FROM control.app_user) OR
+                       EXISTS (SELECT FROM control.audit_log) OR EXISTS (SELECT FROM control.request)
+                """, conn, tx);
+            if (await check.ExecuteScalarAsync(ct) is true)
+            {
+                throw new ControlException(XsBigData.Contracts.Control.ControlErrors.Conflict,
+                    "冻结终导需要空白控制面；先前影子库与审计记录保留在独立副本");
+            }
+        }
 
         var usersInserted = 0;
         foreach (var user in await sqlite.Users.AsNoTracking().ToListAsync(ct))
@@ -114,7 +140,7 @@ public sealed class LegacyImportService(ControlDatabase database, ControlStore s
                 job.Kind,
                 job.Enabled,
                 Math.Max(1, job.IntervalSeconds),
-                string.IsNullOrWhiteSpace(job.Mode) ? "auto" : job.Mode,
+                job.Kind == "sensor-pipeline" ? "incremental" : string.IsNullOrWhiteSpace(job.Mode) ? "auto" : job.Mode,
                 job.SourceTable,
                 job.Note ?? "由 SQLite 作业库导入",
                 job.UpdatedAt == default ? null : ToUtc(job.UpdatedAt)), "legacy-import", conn, tx, ct);

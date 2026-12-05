@@ -70,6 +70,8 @@ try
         "import-legacy" => await ImportLegacyAsync(),
         "confirm-legacy-stop" => await ConfirmLegacyStopAsync(),
         "export-control" => await ExportControlAsync(),
+        "cutover-check" or "export-cutover" or "prepare-legacy-rollback" or "transfer-mirror-owners" or
+            "record-legacy-continuation" => await CutoverAsync(),
         "cdc" or "run" or "map" or "history" or "seed-catalog" or "replay-quarantine" or "census" => await submissions.SubmitAsync(),
         "result" => await submissions.ResultAsync(ParseRequestId()),
         "snapshot-result" => await ReadSnapshotAsync(),
@@ -106,10 +108,20 @@ int Help()
     Console.WriteLine("""
         XsBigData.Migrator CLI(控制面)
           migrate                         执行控制库迁移并打印版本
-          import-legacy --sqlite <路径> [--tables a,b]
+          import-legacy --sqlite <路径> [--tables a,b] [--database <库> --roles <角色列表>]
                                           导入旧账号/审计/作业/水位/旧运行(幂等)
           confirm-legacy-stop             确认旧写入方退出,legacy-running → interrupted
           export-control --out <路径>     导出切换后配置/用户/待执行请求摘要(无凭据)
+          cutover-check --database <库> --roles <旧与新登录角色逗号列表>
+                                          核实冻结身份、会话、准备事务与原 ETL 锁
+          export-cutover --database <库> --roles <角色列表> --out <JSON>
+                                          导出冻结清单、原请求编号、批次与回退边界
+          transfer-mirror-owners --database <库> --roles <角色列表> --owner <身份> --tables <表列表>
+                                          转交明示的镜像表与已有中转表所有权
+          prepare-legacy-rollback --database <库> --roles <角色列表> --out <新 SQLite> [--retain UUID,...]
+                                          准备旧配置与水位；保留原请求在 PG，需逐项提供编号
+          record-legacy-continuation --database <库> --roles <角色列表> --request <UUID> --legacy-run <旧运行号>
+                                          复核已续接区间，停止原请求的自动重试并保留对应关系
           run [<表或管道> ...] [--key K] [--mode M] [--no-wait] [--wait 秒] [--json]
                                           按输入顺序提交，缺省使用已选作业
           map | history [--limit N] | seed-catalog | replay-quarantine | census
@@ -144,14 +156,18 @@ async Task<int> ImportLegacyAsync()
     var sqlite = flags.GetValueOrDefault("--sqlite")
         ?? throw new ControlException(ControlErrors.Invalid, "缺少 --sqlite <migrator.db>");
     var tables = flags.GetValueOrDefault("--tables")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    var report = await importer.ImportAsync(sqlite, tables);
+    var report = flags.ContainsKey("--database") || flags.ContainsKey("--roles")
+        ? await importer.ImportFrozenAsync(sqlite, tables, ReadCutoverFence())
+        : await importer.ImportAsync(sqlite, tables);
     Console.WriteLine(JsonSerializer.Serialize(report, ControlContract.Json));
     return 0;
 }
 
 async Task<int> ConfirmLegacyStopAsync()
 {
-    var count = await importer.ConfirmLegacyStoppedAsync();
+    var count = flags.ContainsKey("--database") || flags.ContainsKey("--roles")
+        ? await new EtlCutoverService(db).ConfirmLegacyStoppedAsync(ReadCutoverFence())
+        : await importer.ConfirmLegacyStoppedAsync();
     Console.WriteLine(JsonSerializer.Serialize(new { interrupted = count }, ControlContract.Json));
     return 0;
 }
@@ -174,6 +190,68 @@ async Task<int> ReadCdcAsync()
     Console.WriteLine(await new MirrorCdcReports(db).GetAsync(positionals.FirstOrDefault()));
     return 0;
 }
+
+async Task<int> CutoverAsync()
+{
+    var fence = ReadCutoverFence();
+    var cutover = new EtlCutoverService(db);
+    if (command == "cutover-check")
+    {
+        await cutover.CheckAsync(fence);
+        Console.WriteLine(JsonSerializer.Serialize(new { database = fence.Database, frozen = fence.LoginRoles, legacyLockAvailable = true },
+            ControlContract.Json));
+        return 0;
+    }
+    if (command == "transfer-mirror-owners")
+    {
+        var owner = RequiredCutoverFlag("--owner");
+        var tables = RequiredCutoverFlag("--tables").Split(',', StringSplitOptions.TrimEntries);
+        var relations = await cutover.TransferMirrorOwnersAsync(fence, owner, tables);
+        Console.WriteLine(JsonSerializer.Serialize(new { owner, relations }, ControlContract.Json));
+        return 0;
+    }
+    if (command == "record-legacy-continuation")
+    {
+        if (!Guid.TryParse(RequiredCutoverFlag("--request"), out var id) || id == Guid.Empty ||
+            !long.TryParse(RequiredCutoverFlag("--legacy-run"), out var legacyRun) || legacyRun <= 0)
+        {
+            throw new ControlException(ControlErrors.Invalid, "--request 或 --legacy-run 格式无效");
+        }
+        var recorded = await cutover.RecordLegacyContinuationAsync(fence, id, legacyRun);
+        Console.WriteLine(JsonSerializer.Serialize(new { requestId = id, legacyRunId = legacyRun, recorded }, ControlContract.Json));
+        return 0;
+    }
+
+    var path = RequiredCutoverFlag("--out");
+    if (command == "export-cutover")
+    {
+        var json = await cutover.ExportAsync(fence);
+        await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+        await using var writer = new StreamWriter(file);
+        await writer.WriteLineAsync(json);
+        return 0;
+    }
+
+    var retained = new List<Guid>();
+    foreach (var raw in flags.TryGetValue("--retain", out var list) ? list.Split(',', StringSplitOptions.TrimEntries) : [])
+    {
+        if (!Guid.TryParse(raw, out var id) || id == Guid.Empty || retained.Contains(id))
+        {
+            throw new ControlException(ControlErrors.Invalid, "--retain 需要不重复的原请求 UUID");
+        }
+        retained.Add(id);
+    }
+    var result = await cutover.PrepareRollbackAsync(fence, path, retained);
+    Console.WriteLine(JsonSerializer.Serialize(new { result.Jobs, result.Users, result.Audits, result.Watermarks, retained },
+        ControlContract.Json));
+    return 0;
+}
+
+CutoverFence ReadCutoverFence() => new(RequiredCutoverFlag("--database"),
+    RequiredCutoverFlag("--roles").Split(',', StringSplitOptions.TrimEntries));
+
+string RequiredCutoverFlag(string flag) => flags.TryGetValue(flag, out var value) && !string.IsNullOrWhiteSpace(value)
+    ? value : throw new ControlException(ControlErrors.Invalid, $"缺少 {flag}");
 
 async Task<int> ReadSnapshotAsync()
 {

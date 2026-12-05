@@ -4,7 +4,8 @@ internal sealed record CliArguments(string Command, Dictionary<string, string> F
 {
     private static readonly HashSet<string> Switches = ["--cli", "--help", "--no-wait", "--json", "--new-source-epoch"];
     private static readonly HashSet<string> Options =
-        ["--actor", "--db", "--every", "--key", "--limit", "--mode", "--out", "--sqlite", "--tables", "--wait", "--from-id", "--to-id"];
+        ["--actor", "--db", "--every", "--key", "--limit", "--mode", "--out", "--sqlite", "--tables", "--wait", "--from-id", "--to-id",
+         "--database", "--roles", "--retain", "--owner", "--request", "--legacy-run"];
 
     public static CliArguments Parse(string[] args)
     {
