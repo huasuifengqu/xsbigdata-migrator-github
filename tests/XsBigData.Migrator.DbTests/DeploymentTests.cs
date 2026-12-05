@@ -42,7 +42,12 @@ public sealed class DeploymentTests
         var memo = $"XS-{commandId}";
         var legacyId = await WaitForLegacyLogAsync(mysql, memo);
         await WaitUntilAsync(
-            () => Task.FromResult((first.ReadLog() + second.ReadLog()).Contains("已有 Migrator 实例负责阀门命令转发", StringComparison.Ordinal)),
+            async () => !first.HasExited && !second.HasExited && await ScalarAsync<long>(conn, """
+                SELECT count(*) FROM pg_locks
+                WHERE locktype = 'advisory' AND granted AND objsubid = 1
+                  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                  AND (classid::bigint << 32 | objid::bigint) = 7813441093
+                """) == 1,
             "两个过渡 Relay 实例没有形成唯一领取者");
         await Task.Delay(TimeSpan.FromSeconds(2));
         Assert.Equal(1L, await ScalarAsync<long>(conn, $"SELECT count(*) FROM public.control_logs WHERE id={commandId}"));
