@@ -18,6 +18,8 @@ migrator.db-wal
 logs/
 # 本地测试夹具(独立 MySQL 实例数据目录、测试产物),不入库
 artifacts/
+# 测试/本地运行生成的 DataProtection 密钥,不入库
+.workflow/dpkeys/
 
 # 运行数据目录(仅忽略其内容,不忽略源码目录本身)。
 # S0-01:旧规则 `/data/` 在本机大小写不敏感文件系统上同时命中源码目录 `Data/`,

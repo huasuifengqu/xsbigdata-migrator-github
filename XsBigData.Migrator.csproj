@@ -7,7 +7,6 @@
     <LangVersion>14</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <BlazorDisableThrowNavigationException>true</BlazorDisableThrowNavigationException>
     <UserSecretsId>0c5f72f1-3922-4ad0-a16a-e0028c0b64f4</UserSecretsId>
   </PropertyGroup>
 
@@ -51,8 +50,6 @@
   <ItemGroup>
     <PackageReference Include="BCrypt.Net-Next" Version="4.2.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.11" />
-    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.11" />
-    <PackageReference Include="MudBlazor" Version="9.8.0" />
     <PackageReference Include="MySqlConnector" Version="2.6.2" />
     <PackageReference Include="Npgsql" Version="10.0.3" />
     <!-- 审查 N-28:最小 OTel 指标集——Hosting 装配 + Runtime 运行时计数 + OTLP 外发

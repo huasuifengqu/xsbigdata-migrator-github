@@ -16,8 +16,8 @@
 | `sql/pg-login-roles.sql` | PostgreSQL 登录身份模板（口令经 psql 变量传入） |
 | `sql/mysql-accounts.sql` | 老库只读账号与过渡 Relay 写账号模板 |
 | `scripts/verify-isolation.sh` | 权限隔离自检（PG/MySQL + 单元用户） |
-| `bin/xsb-migrator` | 运维 CLI 包装器（读写身份分离） |
-| `bin/xsb-migrator-migrate` | 结构迁移入口（发布步骤） |
+| `scripts/xsb-migrator` | 运维 CLI 包装器（读写身份分离） |
+| `scripts/xsb-migrator-migrate` | 结构迁移入口（发布步骤） |
 
 目标机目录：
 
@@ -117,6 +117,10 @@ sudo systemctl edit xsbigdata-migrator-worker
 # TasksMax=512
 ```
 
+反向代理需将控制台所有路径转发到 Web 宿主，允许 `/_blazor` 的 WebSocket Upgrade，并传递 `X-Forwarded-For` 和 `X-Forwarded-Proto`。代理在本机回环地址时使用默认信任范围。代理位于其他主机时，在 `web.env` 中配置 `Forwarded__KnownProxies__0` 或 `Forwarded__KnownNetworks__0`。由代理终止 TLS 时保留 `Migrator__CookieSecure=always`。
+
+升级已有部署时，重新应用 `scripts/control/roles.sql` 中的角色授权，使 `migrator_web` 可以更新作业的 `selected` 列。可在角色核对时用 `has_column_privilege('migrator_web', 'control.job', 'selected', 'UPDATE')` 验证授权。
+
 Web 的 Data Protection 密钥目录固定为 `/var/lib/xsbigdata-migrator/web/keys`，权限过宽时 Web 会拒绝启动；迁移或重装不得删除该目录。指标默认零网络行为，配置 `Control__OtlpEndpoint` 后经 OTLP 外发。
 
 ## 7. 启动与验收
@@ -182,6 +186,8 @@ sudo xsb-migrator result <请求号>
 
 影子阶段写权仍在旧 daemon：新 Worker 保持作业清单为空或只领取显式对照请求，不启用定时；新 Web 只做登录/查询与受控提交；不要同时启动两个设备回执消费者（旧 daemon 与过渡 Relay 共用 advisory lock，只有一个能领取）。
 
+> 当前发行版的根应用已退役内置 Web 控制台，只支持 `--cli <动词>` 与 `--relay-only`；无参数启动会直接退出并提示改用 `XsBigData.Migrator.Web`。旧控制台仅存在于历史发行包，回退时随之恢复，当前源码不再提供旧网页。
+
 ## 9. 切换注册清单
 
 | 旧组件 | 位置 | 停用动作 | 新承接 |
@@ -220,7 +226,7 @@ journalctl -u xsbigdata-migrator-legacy-relay -n 50
 4. 依次重启 `relay -> worker -> web`，每步看 `systemctl status` 与 `journalctl`；
 5. 抽验 `xsb-migrator result <请求号>` 与 `/health`。
 
-回退：
+在同一 PostgreSQL 控制面内回退兼容发行版时使用以下命令。涉及 SQLite 旧执行器的写权交回、原请求续接，或恢复 CDC 和快照时，先按仓库内《S3-01 切换与恢复操作手册》完成对应演练步骤。
 
 ```bash
 sudo ln -sfn /opt/xsbigdata-migrator/releases/<旧版本> /opt/xsbigdata-migrator/current.new
