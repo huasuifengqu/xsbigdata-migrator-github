@@ -10,6 +10,9 @@ release="${2:-$(basename "$(cd "$bundle" && pwd)")}"
 [[ -f "$bundle/VERSION" ]] || { echo "发布包缺少 VERSION:$bundle" >&2; exit 1; }
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+for entry in xsb-migrator xsb-migrator-migrate verify-isolation.sh; do
+    [[ -f "$here/scripts/$entry" ]] || { echo "发布包缺少 CLI 入口 $entry" >&2; exit 1; }
+done
 install_root=/opt/xsbigdata-migrator
 etc_root=/etc/xsbigdata-migrator
 state_root=/var/lib/xsbigdata-migrator
@@ -42,8 +45,8 @@ for name in web worker relay legacy-relay cli migrate; do
     fi
 done
 
-install -m 0755 "$here/bin/xsb-migrator" /usr/local/bin/xsb-migrator
-install -m 0755 "$here/bin/xsb-migrator-migrate" /usr/local/bin/xsb-migrator-migrate
+install -m 0755 "$here/scripts/xsb-migrator" /usr/local/bin/xsb-migrator
+install -m 0755 "$here/scripts/xsb-migrator-migrate" /usr/local/bin/xsb-migrator-migrate
 install -m 0755 "$here/scripts/verify-isolation.sh" /usr/local/bin/xsb-migrator-verify-isolation
 
 # Web 的 Data Protection 密钥目录:只允许服务账户访问,权限过宽时 Web 会拒绝启动。

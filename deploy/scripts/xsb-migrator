@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+set -a
+source /etc/xsbigdata-migrator/cli.env
+set +a
+
+exec dotnet /opt/xsbigdata-migrator/current/cli/XsBigData.Migrator.Cli.dll "$@"

@@ -48,7 +48,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA control TO migrator_web;
 GRANT INSERT, UPDATE ON control.app_user TO migrator_web;
 GRANT INSERT ON control.audit_log TO migrator_web;
 GRANT USAGE ON SEQUENCE control.audit_log_audit_id_seq TO migrator_web;
-GRANT UPDATE (active_revision_id, enabled, interval_seconds, mode, source_table, note) ON control.job TO migrator_web;
+GRANT UPDATE (active_revision_id, enabled, interval_seconds, mode, source_table, note, selected) ON control.job TO migrator_web;
 GRANT INSERT ON control.job_revision TO migrator_web;
 GRANT INSERT, UPDATE ON control.schedule_pointer TO migrator_web;
 
