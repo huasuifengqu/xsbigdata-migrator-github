@@ -5,6 +5,9 @@ using XsBigData.Migrator.Infrastructure;
 
 namespace XsBigData.Migrator.Control.Valve;
 
+public sealed record ValveRelayStats(
+    long Pending, long Unverified, long Confirmed, long Failed, double OldestSeconds, double ReceiptLatencyAvg);
+
 /// <summary>
 /// 阀门派发意图存储与老库适配(S4-02)。
 /// 语义边界:
@@ -421,6 +424,18 @@ public sealed class ValveCommandRelayStore(
         }
 
         return count;
+    }
+
+    public async Task<ValveRelayStats> GetStatsAsync(CancellationToken ct = default)
+    {
+        await using var pg = await database.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand(
+            "SELECT pending_count, unverified_count, confirmed_count, failed_count, oldest_seconds, receipt_latency_avg FROM control.valve_relay_stats()",
+            pg);
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        await row.ReadAsync(ct);
+        return new ValveRelayStats(row.GetInt64(0), row.GetInt64(1), row.GetInt64(2), row.GetInt64(3),
+            row.GetDouble(4), row.GetDouble(5));
     }
 
     /// <summary>拉取观测快照并打点。</summary>

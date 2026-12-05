@@ -4,14 +4,15 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <base href="/" />
-    <link rel="stylesheet" href="/control-console.css" />
+    <link rel="stylesheet" href="_content/MudBlazor/MudBlazor.min.css" />
+    <link rel="stylesheet" href="control-console.css" />
     <title>XsBigData 同步控制台</title>
+    <HeadOutlet @rendermode="InteractiveServer" />
 </head>
 <body>
-    <Router AppAssembly="@typeof(App).Assembly">
-        <Found Context="route">
-            <RouteView RouteData="route" DefaultLayout="@typeof(ConsoleLayout)" />
-        </Found>
-    </Router>
+    <Routes @rendermode="InteractiveServer" />
+    <ReconnectModal />
+    <script src="_content/MudBlazor/MudBlazor.min.js"></script>
+    <script src="_framework/blazor.web.js"></script>
 </body>
 </html>

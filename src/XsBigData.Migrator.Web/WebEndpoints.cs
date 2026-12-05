@@ -14,7 +14,7 @@ namespace XsBigData.Migrator.Web;
 
 internal static class WebEndpoints
 {
-    public const string DatabaseUnavailable = "控制库暂时不可用。若刚提交作业，请刷新当前页并确认重新发送表单，系统会按原请求键查证。";
+    public const string DatabaseUnavailable = "控制库暂时不可用。若刚提交作业，请在当前页面重试，系统会按原请求键查证。";
 
     public static void MapBrowserEndpoints(this WebApplication app)
     {
@@ -73,38 +73,6 @@ internal static class WebEndpoints
             await http.SignOutAsync();
             return Results.Redirect("/login");
         }).RequireAuthorization(AppPolicies.Viewer);
-
-        var write = forms.MapGroup("").RequireAuthorization(AppPolicies.Operator);
-        write.MapPost("/console/jobs/{id:guid}/save", async (
-            Guid id, [FromForm] int revision, [FromForm] bool? enabled, [FromForm] int intervalSeconds,
-            [FromForm] string? mode, [FromForm] string? sourceTable, [FromForm] string? note,
-            HttpContext http, JobConfigurationService jobs, CancellationToken ct) =>
-        {
-            await jobs.SaveAsync(BrowserSession.Actor(http.User), id,
-                new JobSettings(revision, enabled == true, intervalSeconds, mode ?? "auto", sourceTable, note), ct);
-            return Results.Redirect("/");
-        });
-
-        write.MapPost("/console/requests", async (
-            [FromForm] string jobKey, [FromForm] Guid submissionKey,
-            HttpContext http, RequestService service, CancellationToken ct) =>
-        {
-            if (submissionKey == Guid.Empty)
-            {
-                return Error(400, "缺少提交编号，请重新打开作业列表");
-            }
-
-            var accepted = await service.SubmitAsync(BrowserSession.Actor(http.User),
-                new SubmitRequest(jobKey, submissionKey.ToString("D")), TriggerSource.Web, ct);
-            return Results.Redirect($"/requests/{accepted.RequestId:D}");
-        });
-
-        write.MapPost("/console/requests/{id:guid}/cancel", async (
-            Guid id, HttpContext http, RequestService service, CancellationToken ct) =>
-        {
-            await service.CancelAsync(BrowserSession.Actor(http.User), id, ct);
-            return Results.Redirect($"/requests/{id:D}");
-        });
     }
 
     public static void MapRequestApi(this WebApplication app, IConfiguration configuration)

@@ -1,0 +1,83 @@
+@page "/operations/alerts"
+@attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inherits ConsolePageBase
+@inject JobHealthAlerts Alerts
+
+<PageTitle>作业告警 · XsBigData</PageTitle>
+<MudText Typo="Typo.h4" HtmlTag="h1" Class="console-title">作业告警</MudText>
+
+<DataTable TItem="JobHealthIncidentView" Title="告警事件" Items="incidents" Loading="Loading" Error="@LoadError" Refresh="RefreshAsync" Search="Matches"
+           ServerPaged PageSize="@PageSize">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="JobHealthIncidentView" SortBy="@(row => row.JobKey)">作业</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthIncidentView" SortBy="@(row => row.ResolvedAt.HasValue)">状态</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthIncidentView" SortBy="@(row => row.SourceEpoch)">源世代</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthIncidentView" SortBy="@(row => row.Reason)">原因</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthIncidentView" SortBy="@(row => row.OpenedAt)">发生时间</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthIncidentView" SortBy="@(row => row.ResolvedAt ?? DateTimeOffset.MinValue)">恢复时间</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthIncidentView" SortBy="@(row => row.AlertId)">告警编号</MudTableSortLabel></MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="作业"><MudLink Href="@($"/jobs/{Uri.EscapeDataString(row.JobKey)}/history")">@row.JobKey</MudLink></MudTd>
+        <MudTd DataLabel="状态"><StateChip Value="@(row.ResolvedAt is null ? "open" : "resolved")" /></MudTd>
+        <MudTd DataLabel="源世代">@row.SourceEpoch</MudTd>
+        <MudTd DataLabel="原因">@JobHealthAlerts.IssueText(row.Reason)</MudTd>
+        <MudTd DataLabel="发生时间" Class="console-time">@ConsoleText.Time(row.OpenedAt)</MudTd>
+        <MudTd DataLabel="恢复时间" Class="console-time">@ConsoleText.Time(row.ResolvedAt)</MudTd>
+        <MudTd DataLabel="告警编号">@row.AlertId</MudTd>
+    </RowTemplate>
+    <Toolbar><MudSwitch T="bool" Value="includeResolved" ValueChanged="SetResolvedAsync" Color="Color.Primary"
+                   Disabled="@(Loading || !RendererInfo.IsInteractive)" Label="包含已恢复" /></Toolbar>
+</DataTable>
+
+@if (LoadError is null && (beforeOpenedAt is not null || hasOlder))
+{
+    <div class="console-actions">
+        @if (beforeOpenedAt is not null)
+        {
+            <MudButton OnClick="@(() => MoveAsync(null, null))" Color="Color.Primary"
+                       Disabled="@(Loading || !RendererInfo.IsInteractive)">最新告警</MudButton>
+        }
+        @if (hasOlder)
+        {
+            <MudButton OnClick="@(() => MoveAsync(incidents[^1].OpenedAt, incidents[^1].IncidentId))" Color="Color.Primary"
+                       Disabled="@(Loading || !RendererInfo.IsInteractive)">更早的告警</MudButton>
+        }
+    </div>
+}
+
+@code {
+    private const int PageSize = 50;
+    private IReadOnlyList<JobHealthIncidentView> incidents = [];
+    private bool includeResolved;
+    private DateTimeOffset? beforeOpenedAt;
+    private Guid? beforeIncidentId;
+    private bool hasOlder;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await base.OnInitializedAsync();
+        await RefreshAsync();
+    }
+
+    private Task RefreshAsync() => MoveAsync(beforeOpenedAt, beforeIncidentId);
+
+    private Task MoveAsync(DateTimeOffset? openedAt, Guid? incidentId) => LoadAsync(
+        () => Alerts.ListIncidentsAsync(includeResolved, PageSize + 1, openedAt, incidentId, Ct),
+        rows =>
+        {
+            beforeOpenedAt = openedAt;
+            beforeIncidentId = incidentId;
+            hasOlder = rows.Count > PageSize;
+            incidents = rows.Take(PageSize).ToArray();
+        });
+
+    private Task SetResolvedAsync(bool value)
+    {
+        includeResolved = value;
+        return MoveAsync(null, null);
+    }
+
+    private static bool Matches(JobHealthIncidentView row, string query) =>
+        ConsoleText.Contains(row.JobKey, query) || ConsoleText.Contains(JobHealthAlerts.IssueText(row.Reason), query);
+}

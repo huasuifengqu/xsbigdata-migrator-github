@@ -6,12 +6,19 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
-    <!-- 服务端静态 Razor 页无需再次引入旧宿主已引用的 Blazor 客户端资产。 -->
+    <BlazorDisableThrowNavigationException>true</BlazorDisableThrowNavigationException>
+    <!-- 本项目引用同为 Web SDK 的根宿主,框架资产会重复;关闭内置 ASP.NET Core 静态资产,
+         否则 DiscoverPrecompressedAssets 报 _framework/blazor.web.js 资产键重复(MSB4018)。 -->
     <RequiresAspNetWebAssets>false</RequiresAspNetWebAssets>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\XsBigData.Migrator.Control\XsBigData.Migrator.Control.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 旧控制台退役后 MudBlazor 不再由根宿主传递,由新控制台显式引用。 -->
+    <PackageReference Include="MudBlazor" Version="9.8.0" />
   </ItemGroup>
 
 </Project>

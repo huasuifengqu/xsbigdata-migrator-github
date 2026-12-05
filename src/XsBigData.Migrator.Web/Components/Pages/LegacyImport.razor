@@ -1,0 +1,66 @@
+@page "/operations/legacy-import"
+@attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inherits ConsolePageBase
+@inject LegacyImportService Imports
+
+<PageTitle>旧配置导入 · XsBigData</PageTitle>
+<MudText Typo="Typo.h4" HtmlTag="h1" Class="console-title">旧配置导入</MudText>
+
+<DataTable TItem="LegacyImportConflict" Title="导入冲突" Items="conflicts" Loading="Loading" Error="@LoadError" Refresh="RefreshAsync" Search="Matches" EmptyText="暂无导入冲突。"
+           ServerPaged PageSize="@PageSize">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="LegacyImportConflict" SortBy="@(row => row.Id)">编号</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="LegacyImportConflict" SortBy="@(row => row.Kind)">类别</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="LegacyImportConflict" SortBy="@(row => row.Identity)">标识</MudTableSortLabel></MudTh>
+        <MudTh>详情</MudTh>
+        <MudTh><MudTableSortLabel T="LegacyImportConflict" SortBy="@(row => row.CreatedAt)">记录时间</MudTableSortLabel></MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="编号">@row.Id</MudTd>
+        <MudTd DataLabel="类别">@row.Kind</MudTd>
+        <MudTd DataLabel="标识">@ConsoleText.Detail(row.Identity)</MudTd>
+        <MudTd DataLabel="详情">@ConsoleText.Detail(row.Detail)</MudTd>
+        <MudTd DataLabel="记录时间" Class="console-time">@ConsoleText.Time(row.CreatedAt)</MudTd>
+    </RowTemplate>
+</DataTable>
+
+@if (LoadError is null && (before is not null || hasOlder))
+{
+    <div class="console-actions">
+        @if (before is not null)
+        {
+            <MudButton OnClick="@(() => MoveAsync(null))" Color="Color.Primary"
+                       Disabled="@(Loading || !RendererInfo.IsInteractive)">最新冲突</MudButton>
+        }
+        @if (hasOlder)
+        {
+            <MudButton OnClick="@(() => MoveAsync(conflicts[^1].Id))" Color="Color.Primary"
+                       Disabled="@(Loading || !RendererInfo.IsInteractive)">更早的冲突</MudButton>
+        }
+    </div>
+}
+
+@code {
+    private const int PageSize = 50;
+    private IReadOnlyList<LegacyImportConflict> conflicts = [];
+    private long? before;
+    private bool hasOlder;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await base.OnInitializedAsync();
+        await RefreshAsync();
+    }
+
+    private Task RefreshAsync() => MoveAsync(before);
+
+    private Task MoveAsync(long? cursor) => LoadAsync(() => Imports.ListConflictsAsync(PageSize + 1, cursor, Ct), rows =>
+    {
+        before = cursor;
+        hasOlder = rows.Count > PageSize;
+        conflicts = rows.Take(PageSize).ToArray();
+    });
+
+    private static bool Matches(LegacyImportConflict row, string query) =>
+        ConsoleText.Contains(row.Kind, query) || ConsoleText.Contains(row.Identity, query);
+}

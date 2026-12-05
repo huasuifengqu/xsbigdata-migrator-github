@@ -1,0 +1,7 @@
+<MudChip T="string" Size="Size.Small" Variant="Variant.Outlined" Color="@ConsoleText.StateColor(Value)">
+    @ConsoleText.State(Value)
+</MudChip>
+
+@code {
+    [Parameter, EditorRequired] public string Value { get; set; } = "";
+}

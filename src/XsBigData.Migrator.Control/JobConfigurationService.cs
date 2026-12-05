@@ -38,6 +38,27 @@ public sealed class JobConfigurationService(ControlDatabase database, ControlSto
         return jobs;
     }
 
+    public async Task<IReadOnlyList<JobDefinition>> ListDefinitionsAsync(bool includeUnselected, CancellationToken ct = default)
+    {
+        await using var conn = await database.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT j.job_key, j.kind, r.enabled, r.interval_seconds, r.mode, r.source_table, j.note, j.selected
+            FROM control.job j JOIN control.job_revision r ON r.revision_id = j.active_revision_id
+            WHERE $1 OR j.selected ORDER BY j.job_key
+            """, conn);
+        cmd.Parameters.AddWithValue(includeUnselected);
+        var jobs = new List<JobDefinition>();
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        while (await row.ReadAsync(ct))
+        {
+            jobs.Add(new JobDefinition(row.GetString(0), row.GetString(1), row.GetBoolean(2), row.GetInt32(3),
+                row.GetString(4), row.IsDBNull(5) ? null : row.GetString(5), row.IsDBNull(6) ? null : row.GetString(6),
+                Selected: row.GetBoolean(7)));
+        }
+
+        return jobs;
+    }
+
     public async Task<JobConfiguration?> GetAsync(Guid jobId, CancellationToken ct = default)
     {
         await using var conn = await database.OpenAsync(ct);
@@ -61,18 +82,21 @@ public sealed class JobConfigurationService(ControlDatabase database, ControlSto
     }
 
     public async Task<bool> SetSelectionAsync(
-        ActorContext actor, JobDefinition definition, bool selected, int? interval, bool advanceSourceEpoch = false, CancellationToken ct = default)
+        ActorContext actor, JobDefinition definition, bool selected, int? interval, bool advanceSourceEpoch = false, bool existingOnly = false, CancellationToken ct = default)
     {
         await using var conn = await database.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
         await ControlAccounts.RequireOperatorAsync(conn, tx, actor, ct);
         var existing = await store.GetActiveJobAsync(definition.JobKey, conn, tx, ct);
-        if (existing is null && !selected)
+        if (existing is null && (!selected || existingOnly))
         {
             return false;
         }
 
-        ValidateSource(definition.SourceTable, definition.Kind);
+        if (!existingOnly)
+        {
+            ValidateSource(definition.SourceTable, definition.Kind);
+        }
         var id = existing?.JobId ?? await store.EnsureJobAsync(definition with { Selected = false }, actor.CallerId, conn, tx, ct);
         var current = await ReadAsync(conn, tx, id, ct)
             ?? throw new ControlException(ControlErrors.NotFound, "作业不存在");
@@ -82,13 +106,13 @@ public sealed class JobConfigurationService(ControlDatabase database, ControlSto
         choice.Parameters.AddWithValue(id);
         choice.Parameters.AddWithValue(selected);
         var changed = await choice.ExecuteNonQueryAsync(ct) != 0;
-        if (!selected && !changed)
+        if (!changed && (!selected || existingOnly))
         {
             return false;
         }
 
         var settings = new JobSettings(current.Revision, selected && (interval is not null || current.Enabled),
-            interval ?? current.IntervalSeconds, selected ? definition.Mode : current.Mode,
+            interval ?? current.IntervalSeconds, selected && !existingOnly ? definition.Mode : current.Mode,
             current.SourceTable, current.Note, AdvanceSourceEpoch: selected && existing is not null && advanceSourceEpoch);
         if (settings.AdvanceSourceEpoch || settings.Enabled != current.Enabled || settings.IntervalSeconds != current.IntervalSeconds || settings.Mode != current.Mode)
         {

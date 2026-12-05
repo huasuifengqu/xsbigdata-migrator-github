@@ -1,3 +1,6 @@
+using System.Net;
+using Microsoft.AspNetCore.HttpOverrides;
+using MudBlazor.Services;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.DataProtection;
 using Npgsql;
@@ -9,7 +12,32 @@ using XsBigData.Migrator.Web.Components;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddControlCore(builder.Configuration);
-builder.Services.AddRazorComponents();
+builder.Services.AddRazorComponents().AddInteractiveServerComponents();
+builder.Services.AddCascadingAuthenticationState();
+builder.Services.AddMudServices();
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    foreach (var proxy in builder.Configuration.GetSection("Forwarded:KnownProxies").GetChildren())
+    {
+        if (!IPAddress.TryParse(proxy.Value, out var address))
+        {
+            throw new InvalidOperationException($"{proxy.Path} 必须是代理的 IP 地址");
+        }
+
+        options.KnownProxies.Add(address);
+    }
+
+    foreach (var network in builder.Configuration.GetSection("Forwarded:KnownNetworks").GetChildren())
+    {
+        if (!System.Net.IPNetwork.TryParse(network.Value, out var range))
+        {
+            throw new InvalidOperationException($"{network.Path} 必须是代理的 CIDR 网段");
+        }
+
+        options.KnownIPNetworks.Add(range);
+    }
+});
 builder.Services.AddSingleton<LoginAttemptGuard>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(options =>
@@ -40,6 +68,7 @@ if (builder.Configuration["Control:Web:KeyPath"] is { Length: > 0 } keyPath)
 }
 
 var app = builder.Build();
+app.UseForwardedHeaders();
 var controlDatabase = app.Services.GetRequiredService<ControlDatabase>();
 if (app.Services.GetRequiredService<ControlOptions>().MigrateOnStart)
 {
@@ -92,6 +121,6 @@ app.UseAntiforgery();
 app.MapStaticAssets();
 app.MapBrowserEndpoints();
 app.MapRequestApi(builder.Configuration);
-app.MapRazorComponents<App>();
+app.MapRazorComponents<App>().AddInteractiveServerRenderMode();
 
 await app.RunAsync();

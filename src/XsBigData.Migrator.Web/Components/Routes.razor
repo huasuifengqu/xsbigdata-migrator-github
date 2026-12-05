@@ -1,0 +1,19 @@
+@using XsBigData.Migrator.Web.Components.Pages
+
+<Router AppAssembly="@typeof(App).Assembly" NotFoundPage="@typeof(NotFound)">
+    <Found Context="route">
+        <AuthorizeRouteView RouteData="route" DefaultLayout="@typeof(MainLayout)">
+            <NotAuthorized Context="auth">
+                @if (auth.User.Identity?.IsAuthenticated == true)
+                {
+                    <CommandError />
+                }
+                else
+                {
+                    <RedirectToLogin />
+                }
+            </NotAuthorized>
+        </AuthorizeRouteView>
+        <FocusOnNavigate RouteData="route" Selector="h1" />
+    </Found>
+</Router>

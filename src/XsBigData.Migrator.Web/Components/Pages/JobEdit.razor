@@ -1,51 +1,99 @@
 @page "/jobs/{Id:guid}/edit"
 @attribute [Authorize(Policy = AppPolicies.Operator)]
+@inherits ConsolePageBase
 @inject JobConfigurationService Jobs
 
-<p><a href="/">返回作业列表</a></p>
-@if (job is not null)
+<PageTitle>编辑作业 · XsBigData</PageTitle>
+<MudLink Href="/">返回作业列表</MudLink>
+<MudText Typo="Typo.h4" HtmlTag="h1" Class="console-title">编辑作业</MudText>
+<LoadStatus Loading="Loading" Error="@LoadError" Retry="RefreshAsync" />
+@if (!Loading && LoadError is null)
 {
-    <section class="panel narrow">
-        <h1>编辑作业</h1>
-        <p>@job.JobKey · 修订 @job.Revision · 源世代 @job.SourceEpoch</p>
-        <form class="fields" method="post" action="@($"/console/jobs/{Id:D}/save")">
-            <AntiforgeryToken />
-            <input type="hidden" name="revision" value="@job.Revision" />
-            <label class="check"><input type="checkbox" name="enabled" value="true" checked="@job.Enabled" /> 启用</label>
-            <label>周期（秒） <input name="intervalSeconds" type="number" min="1" value="@job.IntervalSeconds" required /></label>
-            @if (job.Kind == "mirror")
-            {
-                <label>源表 <input name="sourceTable" value="@job.SourceTable" required /></label>
-                <label>同步模式
-                    <select name="mode" value="@job.Mode">
-                        <option value="auto">自动</option>
-                        <option value="incremental">增量</option>
-                        <option value="full">全量</option>
-                    </select>
-                </label>
-                <small>修改源表或同步模式会建立新的源世代并使用独立检查点。</small>
-            }
-            <label>备注 <textarea name="note" maxlength="2000" rows="3">@job.Note</textarea></label>
-            <button type="submit">保存配置</button>
-        </form>
-    </section>
-}
-else
-{
-    <h1>作业不存在</h1>
+    @if (job is not null)
+    {
+        <MudPaper Outlined Class="console-panel">
+            <MudText Typo="Typo.subtitle1">@job.JobKey · 修订 @revision · 源世代 @job.SourceEpoch</MudText>
+            <MudForm @ref="form" @key="job" Disabled="@(saving || !RendererInfo.IsInteractive)">
+                <MudSwitch T="bool" @bind-Value="enabled" Label="启用调度" Color="Color.Primary" Class="my-2" />
+                <MudNumericField T="int" @bind-Value="interval" Min="1" Label="周期（秒）" Required
+                                 Variant="Variant.Outlined" Class="mb-3" />
+                @if (job.Kind == "mirror")
+                {
+                    <MudTextField T="string" @bind-Value="sourceTable" Label="源表" Required Variant="Variant.Outlined" Class="mb-3" />
+                    <MudSelect T="string" @bind-Value="mode" Label="同步模式" Variant="Variant.Outlined"
+                               HelperText="修改源表或同步模式会建立新的源世代并使用独立检查点。">
+                        <MudSelectItem Value="@("auto")">自动</MudSelectItem>
+                        <MudSelectItem Value="@("incremental")">增量</MudSelectItem>
+                        <MudSelectItem Value="@("full")">全量</MudSelectItem>
+                    </MudSelect>
+                }
+                <MudTextField T="string" @bind-Value="note" Label="备注" MaxLength="2000" Lines="3"
+                              Variant="Variant.Outlined" Class="my-3" />
+                <MudButton OnClick="SaveAsync" Disabled="@(saving || !RendererInfo.IsInteractive)"
+                           Variant="Variant.Filled" Color="Color.Primary">保存配置</MudButton>
+            </MudForm>
+        </MudPaper>
+    }
+    else
+    {
+        <MudAlert Severity="Severity.Info">作业不存在</MudAlert>
+    }
 }
 
 @code {
     [Parameter] public Guid Id { get; set; }
-    [CascadingParameter] public HttpContext Http { get; set; } = default!;
     private JobConfiguration? job;
+    private MudForm? form;
+    private int revision;
+    private bool enabled;
+    private int interval;
+    private string mode = "auto";
+    private string? sourceTable;
+    private string? note;
+    private bool saving;
 
-    protected override async Task OnParametersSetAsync()
+    protected override Task OnParametersSetAsync() => RefreshAsync();
+
+    private Task RefreshAsync() => LoadAsync(() => Jobs.GetAsync(Id, Ct), current =>
     {
-        job = await Jobs.GetAsync(Id, Http.RequestAborted);
-        if (job is null && !Http.Response.HasStarted)
+        job = current;
+        if (current is not null)
         {
-            Http.Response.StatusCode = 404;
+            (revision, enabled, interval, mode, sourceTable, note) =
+                (current.Revision, current.Enabled, current.IntervalSeconds, current.Mode, current.SourceTable, current.Note);
+        }
+    });
+
+    private async Task SaveAsync()
+    {
+        if (saving || form is null || job is null)
+        {
+            return;
+        }
+
+        var id = job.JobId;
+        saving = true;
+        try
+        {
+            await RunAsync(async () =>
+            {
+                await form.ValidateAsync();
+                if (!form.IsValid || Id != id || Ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                await Jobs.SaveAsync(Actor, id, new JobSettings(revision, enabled, interval, mode, sourceTable, note), Ct);
+                if (Id == id && !Ct.IsCancellationRequested)
+                {
+                    Snackbar.Add("作业配置已保存。", Severity.Success);
+                    Navigation.NavigateTo("/");
+                }
+            }, reloadOnConflict: RefreshAsync);
+        }
+        finally
+        {
+            saving = false;
         }
     }
 }

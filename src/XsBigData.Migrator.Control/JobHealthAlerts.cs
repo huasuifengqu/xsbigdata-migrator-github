@@ -5,10 +5,50 @@ using XsBigData.Contracts.Control;
 
 namespace XsBigData.Migrator.Control;
 
+public sealed record JobHealthIncidentView(
+    Guid IncidentId, string JobKey, int SourceEpoch, string Reason, DateTimeOffset OpenedAt,
+    DateTimeOffset? ResolvedAt, long AlertId);
+
 public sealed class JobHealthAlerts(ControlDatabase database, JobHealthService health, TimeProvider clock)
 {
     private const long ScanLock = 0x5853424A4F42484C;
     private sealed record Incident(Guid Id, int SourceEpoch, long AlertId, DateTime AlertAt, string Reason);
+
+    public async Task<IReadOnlyList<JobHealthIncidentView>> ListIncidentsAsync(
+        bool includeResolved, int limit, DateTimeOffset? beforeOpenedAt = null, Guid? beforeIncidentId = null,
+        CancellationToken ct = default)
+    {
+        await using var conn = await database.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT i.incident_id, j.job_key, i.source_epoch, i.reason, i.opened_at, i.resolved_at, i.alert_id
+            FROM control.job_health_incident i JOIN control.job j ON j.job_id = i.job_id
+            WHERE ($1 OR i.resolved_at IS NULL)
+              AND ($2::timestamptz IS NULL OR (i.opened_at, i.incident_id) < ($2, $3))
+            ORDER BY i.opened_at DESC, i.incident_id DESC LIMIT $4
+            """, conn);
+        cmd.Parameters.AddWithValue(includeResolved);
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.TimestampTz,
+            Value = (object?)beforeOpenedAt ?? DBNull.Value,
+        });
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Uuid,
+            Value = (object?)beforeIncidentId ?? DBNull.Value,
+        });
+        cmd.Parameters.AddWithValue(Math.Clamp(limit, 1, 100));
+        var incidents = new List<JobHealthIncidentView>();
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        while (await row.ReadAsync(ct))
+        {
+            incidents.Add(new JobHealthIncidentView(row.GetGuid(0), row.GetString(1), row.GetInt32(2),
+                row.GetString(3), row.GetFieldValue<DateTimeOffset>(4),
+                row.IsDBNull(5) ? null : row.GetFieldValue<DateTimeOffset>(5), row.GetInt64(6)));
+        }
+
+        return incidents;
+    }
 
     public async Task<IReadOnlyList<JobHealthDetail>?> ScanAsync(CancellationToken ct = default)
     {

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
+using NpgsqlTypes;
 using XsBigData.Migrator.Data;
 
 namespace XsBigData.Migrator.Control;
@@ -12,6 +13,8 @@ public sealed record ImportReport(
     int CheckpointsUpserted,
     int LegacyRunsImported,
     int Conflicts);
+
+public sealed record LegacyImportConflict(long Id, string Kind, string Identity, string Detail, DateTimeOffset CreatedAt);
 
 public sealed record ExportReport(
     int Users,
@@ -27,6 +30,33 @@ public sealed record ExportReport(
 public sealed class LegacyImportService(ControlDatabase database, ControlStore store)
 {
     private static readonly TimeZoneInfo Beijing = ResolveBeijing();
+
+    public async Task<IReadOnlyList<LegacyImportConflict>> ListConflictsAsync(
+        int limit, long? beforeId = null, CancellationToken ct = default)
+    {
+        await using var conn = await database.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT id, kind, identity, detail::text, created_at
+            FROM control.legacy_import_conflict
+            WHERE $1::bigint IS NULL OR id < $1
+            ORDER BY id DESC LIMIT $2
+            """, conn);
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            NpgsqlDbType = NpgsqlDbType.Bigint,
+            Value = (object?)beforeId ?? DBNull.Value,
+        });
+        cmd.Parameters.AddWithValue(Math.Clamp(limit, 1, 100));
+        var conflicts = new List<LegacyImportConflict>();
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        while (await row.ReadAsync(ct))
+        {
+            conflicts.Add(new LegacyImportConflict(row.GetInt64(0), row.GetString(1), row.GetString(2),
+                row.GetString(3), row.GetFieldValue<DateTimeOffset>(4)));
+        }
+
+        return conflicts;
+    }
 
     public async Task<ImportReport> ImportAsync(
         string sqlitePath,

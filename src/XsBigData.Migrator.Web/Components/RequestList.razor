@@ -1,25 +1,28 @@
-@if (Items.Count == 0)
-{
-    <p>暂无请求。</p>
-}
-else
-{
-    <div class="table-wrap">
-        <table>
-            <thead><tr><th>请求编号</th><th>作业</th><th>修订</th><th>状态</th><th>提交时间（北京时间）</th></tr></thead>
-            <tbody>
-                @foreach (var item in Items)
-                {
-                    <tr>
-                        <td><a href="@($"/requests/{item.Id:D}")"><code>@item.Id</code></a></td><td>@item.JobKey</td>
-                        <td>@item.Revision</td><td>@ConsoleText.Status(item.Status)</td><td>@ConsoleText.Time(item.CreatedAt)</td>
-                    </tr>
-                }
-            </tbody>
-        </table>
-    </div>
-}
+<DataTable TItem="RequestSummary" Title="@Title" Items="Items" Search="Matches" Loading="Loading" Error="@Error" Refresh="Refresh" EmptyText="暂无请求。">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="RequestSummary" SortBy="@(row => row.Id)">请求编号</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="RequestSummary" SortBy="@(row => row.JobKey)">作业</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="RequestSummary" SortBy="@(row => row.Revision)">修订</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="RequestSummary" SortBy="@(row => ConsoleText.State(row.Status))">状态</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="RequestSummary" SortBy="@(row => row.CreatedAt)">提交时间（北京时间）</MudTableSortLabel></MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="请求编号"><MudLink Href="@($"/requests/{row.Id:D}")"><code>@row.Id</code></MudLink></MudTd>
+        <MudTd DataLabel="作业">@row.JobKey</MudTd>
+        <MudTd DataLabel="修订">@row.Revision</MudTd>
+        <MudTd DataLabel="状态"><StateChip Value="@row.Status" /></MudTd>
+        <MudTd DataLabel="提交时间（北京时间）" Class="console-time">@ConsoleText.Time(row.CreatedAt)</MudTd>
+    </RowTemplate>
+</DataTable>
 
 @code {
     [Parameter, EditorRequired] public IReadOnlyList<RequestSummary> Items { get; set; } = [];
+    [Parameter] public string Title { get; set; } = "最近请求";
+    [Parameter] public bool Loading { get; set; }
+    [Parameter] public string? Error { get; set; }
+    [Parameter] public EventCallback Refresh { get; set; }
+
+    private static bool Matches(RequestSummary row, string query) =>
+        ConsoleText.Contains(row.JobKey, query) || ConsoleText.Contains(row.Id.ToString("D"), query)
+        || ConsoleText.Contains(ConsoleText.State(row.Status), query);
 }

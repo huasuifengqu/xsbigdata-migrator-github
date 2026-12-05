@@ -1,104 +1,73 @@
 @page "/operations/health"
 @attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inherits ConsolePageBase
 @inject JobHealthService HealthService
 
-<h1>作业健康</h1>
-@if (!report.DatabaseReady)
+<PageTitle>作业健康 · XsBigData</PageTitle>
+<MudText Typo="Typo.h4" HtmlTag="h1" Class="console-title">作业健康</MudText>
+@if (report is { DatabaseReady: true } && LoadError is null)
 {
-    <p role="status">控制库未就绪。</p>
-}
-else
-{
-    <p>观测时间 @ConsoleText.Time(report.ObservedAt)</p>
-    <ul>
+    <MudText Typo="Typo.body2" Class="mb-2">观测时间（北京时间） @ConsoleText.Time(report.ObservedAt)</MudText>
+    <div class="console-metrics">
         @foreach (var worker in report.Workers)
         {
-            <li>@(worker.Kind == "relay" ? "Relay" : "ETL Worker") · @WorkerStatus(worker.Status) · 最近心跳 @ConsoleText.Time(worker.LastHeartbeatAt)</li>
+            <MudPaper Outlined Class="pa-3">
+                <MudText Typo="Typo.subtitle2">@(worker.Kind == "relay" ? "Relay" : "ETL Worker")</MudText>
+                <MudChip T="string" Size="Size.Small" Color="@(worker.Status == "healthy" ? Color.Success : Color.Warning)">
+                    @WorkerStatus(worker.Status)
+                </MudChip>
+                <MudText Typo="Typo.body2">最近心跳 @ConsoleText.Time(worker.LastHeartbeatAt)</MudText>
+            </MudPaper>
         }
-    </ul>
-
-    @if (report.Jobs.Count == 0)
-    {
-        <p>尚未配置作业。</p>
-    }
-    else
-    {
-        <div class="table-wrap">
-            <table>
-                <thead><tr><th scope="col">作业</th><th scope="col">状态</th><th scope="col">最近尝试</th>
-                    <th scope="col">最近成功</th><th scope="col">最近实质变化</th><th scope="col">源位置</th>
-                    <th scope="col">目标检查点</th><th scope="col">最老排队</th></tr></thead>
-                <tbody>
-                    @foreach (var job in report.Jobs)
-                    {
-                        <tr>
-                            <th scope="row"><a href="@($"/jobs/{Uri.EscapeDataString(job.JobKey)}/history")">@job.JobKey</a></th>
-                            <td>
-                                @State(job.State)
-                                @if (job.Issue is { } issue)
-                                {
-                                    <small>@JobHealthAlerts.IssueText(issue)</small>
-                                }
-                            </td>
-                            <td>
-                                @ConsoleText.Time(job.LastAttemptAt)
-                                @if (job.LastAttemptStatus is { } attempt)
-                                {
-                                    <small>@ConsoleText.Status(attempt)</small>
-                                }
-                                @if (job.LastRequestId is { } request)
-                                {
-                                    <a href="@($"/requests/{request:D}")">请求详情</a>
-                                }
-                                @if (job.LastError is { Length: > 0 } error)
-                                {
-                                    <small>@ConsoleText.Error(error, Http.User.IsInRole("operator"))</small>
-                                }
-                            </td>
-                            <td>@ConsoleText.Time(job.LastSuccessAt)</td>
-                            <td>@ConsoleText.Time(job.LastChangedAt)</td>
-                            <td>@(job.SourcePosition ?? "—")</td>
-                            <td>
-                                @(job.Checkpoint ?? "—")
-                                @if (job.Backlog is > 0)
-                                {
-                                    <small>落后 @job.Backlog @(job.BacklogUnit == "bytes" ? "字节" : "源键单位")</small>
-                                }
-                            </td>
-                            <td>@ConsoleText.Time(job.OldestQueuedAt)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-    }
+    </div>
 }
 
-@code {
-    [CascadingParameter] public HttpContext Http { get; set; } = default!;
-    private JobHealthReport report = new(false, default, [], []);
+<DataTable TItem="JobHealthDetail" Title="健康明细" Items="@(report?.Jobs ?? [])" Loading="Loading" Error="@(LoadError ?? (report is { DatabaseReady: false } ? "控制库未就绪。" : null))" Refresh="RefreshAsync" Search="Matches" EmptyText="尚未配置作业。">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="JobHealthDetail" SortBy="@(row => row.JobKey)">作业</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthDetail" SortBy="@(row => ConsoleText.State(row.State))">状态</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthDetail" SortBy="@(row => row.LastAttemptAt ?? DateTimeOffset.MinValue)">最近尝试</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthDetail" SortBy="@(row => row.LastSuccessAt ?? DateTimeOffset.MinValue)">最近成功</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthDetail" SortBy="@(row => row.LastChangedAt ?? DateTimeOffset.MinValue)">最近实质变化</MudTableSortLabel></MudTh>
+        <MudTh>源位置</MudTh>
+        <MudTh>目标检查点</MudTh>
+        <MudTh><MudTableSortLabel T="JobHealthDetail" SortBy="@(row => row.OldestQueuedAt ?? DateTimeOffset.MinValue)">最老排队</MudTableSortLabel></MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="作业"><MudLink Href="@($"/jobs/{Uri.EscapeDataString(row.JobKey)}/history")">@row.JobKey</MudLink></MudTd>
+        <MudTd DataLabel="状态"><div class="console-cell-stack"><StateChip Value="@row.State" />
+            @if (row.Issue is { } issue) { <small>@JobHealthAlerts.IssueText(issue)</small> }</div></MudTd>
+        <MudTd DataLabel="最近尝试"><div class="console-cell-stack">@ConsoleText.Time(row.LastAttemptAt)
+            @if (row.LastAttemptStatus is { } attempt) { <small>@ConsoleText.State(attempt)</small> }
+            @if (row.LastRequestId is { } request) { <MudLink Href="@($"/requests/{request:D}")">请求详情</MudLink> }
+            @if (row.LastError is { Length: > 0 } error) { <small>@ConsoleText.Error(error, IsOperator)</small> }</div></MudTd>
+        <MudTd DataLabel="最近成功" Class="console-time">@ConsoleText.Time(row.LastSuccessAt)</MudTd>
+        <MudTd DataLabel="最近实质变化" Class="console-time">@ConsoleText.Time(row.LastChangedAt)</MudTd>
+        <MudTd DataLabel="源位置">@(row.SourcePosition ?? "—")</MudTd>
+        <MudTd DataLabel="目标检查点"><div class="console-cell-stack">@(row.Checkpoint ?? "—")
+            @if (row.Backlog is > 0) { <small>落后 @ConsoleText.Number(row.Backlog) @(row.BacklogUnit == "bytes" ? "字节" : "源键单位")</small> }</div></MudTd>
+        <MudTd DataLabel="最老排队" Class="console-time">@ConsoleText.Time(row.OldestQueuedAt)</MudTd>
+    </RowTemplate>
+</DataTable>
 
-    protected override async Task OnInitializedAsync() =>
-        report = await HealthService.ProbeAsync(includeJobs: true, Http.RequestAborted);
+@code {
+    private JobHealthReport? report;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await base.OnInitializedAsync();
+        await RefreshAsync();
+    }
+
+    private Task RefreshAsync() => LoadAsync(() => HealthService.ProbeAsync(includeJobs: true, Ct), result => report = result);
+
+    private static bool Matches(JobHealthDetail row, string query) =>
+        ConsoleText.Contains(row.JobKey, query) || ConsoleText.Contains(ConsoleText.State(row.State), query);
 
     private static string WorkerStatus(string status) => status switch
     {
         "healthy" => "在线",
         "stale" => "心跳超时",
         _ => "尚未上报",
-    };
-
-    private static string State(string value) => value switch
-    {
-        "disabled" => "停用",
-        "never-run" => "未首跑",
-        "healthy" => "同步正常",
-        "idle" => "空跑或无变化",
-        "retrying" => "等待重试",
-        "lagging" => "源数据积压",
-        "overdue" => "同步超期",
-        "source-stale" => "源数据停更",
-        "paused" => "已暂停",
-        _ => ConsoleText.Status(value),
     };
 }

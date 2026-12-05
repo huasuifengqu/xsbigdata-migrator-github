@@ -250,7 +250,7 @@ public sealed class ControlPlaneTests
         {
             var accounts = new ControlAccounts(db);
             Assert.True(await accounts.NeedsSetupAsync(default));
-            const string password = "fixture-login-123";
+            const string password = "Fixture-Login-2026!A";
             async Task<bool> InitializeAsync(string name)
             {
                 try
@@ -278,6 +278,41 @@ public sealed class ControlPlaneTests
             revoke.CommandText = "UPDATE control.app_user SET role = 'operator'";
             await revoke.ExecuteNonQueryAsync();
             Assert.False(await accounts.IsCurrentAsync(user.Id, user.Role, user.SessionVersion, default));
+        }
+    }
+
+    [Fact]
+    public async Task PasswordChange_RequiresCurrentPassword_RotatesSessionAndRejectsWeakOrReused()
+    {
+        var (pg, db) = await MigratedAsync();
+        await using (pg)
+        {
+            var accounts = new ControlAccounts(db);
+            const string initial = "Fixture-Initial-2026!A";
+            const string changed = "Fixture-Changed-2026!B";
+            await accounts.InitializeAsync("password-op", "Password Operator", initial, default);
+            var user = Assert.IsType<ControlAccount>(await accounts.SignInAsync("password-op", initial, default));
+            var actor = new ActorContext($"web:{user.Id:D}", ActorRole.Operator)
+            {
+                UserId = user.Id,
+                SessionVersion = user.SessionVersion,
+            };
+
+            var wrongCurrent = await Assert.ThrowsAsync<ControlException>(
+                () => accounts.ChangePasswordAsync(actor, "Wrong-Current-2026!X", changed, default));
+            Assert.Equal(ControlErrors.Invalid, wrongCurrent.Code);
+            var weak = await Assert.ThrowsAsync<ControlException>(
+                () => accounts.ChangePasswordAsync(actor, initial, "short-pass1!", default));
+            Assert.Equal(ControlErrors.Invalid, weak.Code);
+            var reused = await Assert.ThrowsAsync<ControlException>(
+                () => accounts.ChangePasswordAsync(actor, initial, initial, default));
+            Assert.Equal(ControlErrors.Invalid, reused.Code);
+
+            await accounts.ChangePasswordAsync(actor, initial, changed, default);
+            Assert.False(await accounts.IsCurrentAsync(user.Id, user.Role, user.SessionVersion, default));
+            Assert.Null(await accounts.SignInAsync("password-op", initial, default));
+            var renewed = Assert.IsType<ControlAccount>(await accounts.SignInAsync("password-op", changed, default));
+            Assert.True(await accounts.IsCurrentAsync(renewed.Id, renewed.Role, renewed.SessionVersion, default));
         }
     }
 

@@ -1,0 +1,64 @@
+@page "/operations/audit"
+@attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inherits ConsolePageBase
+@inject ControlAccounts Accounts
+
+<PageTitle>审计日志 · XsBigData</PageTitle>
+<MudText Typo="Typo.h4" HtmlTag="h1" Class="console-title">审计日志</MudText>
+
+<DataTable TItem="AuditEntry" Title="操作记录" Items="entries" Loading="Loading" Error="@LoadError" Refresh="RefreshAsync" Search="Matches"
+           ServerPaged PageSize="@PageSize">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="AuditEntry" SortBy="@(row => row.Id)">编号</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="AuditEntry" SortBy="@(row => row.CreatedAt)">时间（北京时间）</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="AuditEntry" SortBy="@(row => row.Action)">操作</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="AuditEntry" SortBy="@(row => row.UserDisplayName ?? "")">操作人</MudTableSortLabel></MudTh>
+        <MudTh>详情</MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="编号">@row.Id</MudTd>
+        <MudTd DataLabel="时间（北京时间）" Class="console-time">@ConsoleText.Time(row.CreatedAt)</MudTd>
+        <MudTd DataLabel="操作">@row.Action</MudTd>
+        <MudTd DataLabel="操作人">@(row.UserDisplayName ?? "—")</MudTd>
+        <MudTd DataLabel="详情">@ConsoleText.Detail(row.Detail)</MudTd>
+    </RowTemplate>
+</DataTable>
+
+@if (LoadError is null && (before is not null || hasOlder))
+{
+    <div class="console-actions">
+        @if (before is not null)
+        {
+            <MudButton OnClick="@(() => MoveAsync(null))" Color="Color.Primary" Disabled="@(Loading || !RendererInfo.IsInteractive)">最新记录</MudButton>
+        }
+        @if (hasOlder)
+        {
+            <MudButton OnClick="@(() => MoveAsync(entries[^1].Id))" Color="Color.Primary" Disabled="@(Loading || !RendererInfo.IsInteractive)">更早的记录</MudButton>
+        }
+    </div>
+}
+
+@code {
+    private const int PageSize = 50;
+    private IReadOnlyList<AuditEntry> entries = [];
+    private long? before;
+    private bool hasOlder;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await base.OnInitializedAsync();
+        await RefreshAsync();
+    }
+
+    private Task RefreshAsync() => MoveAsync(before);
+
+    private Task MoveAsync(long? cursor) => LoadAsync(() => Accounts.ListAuditAsync(cursor, PageSize + 1, Ct), rows =>
+    {
+        before = cursor;
+        hasOlder = rows.Count > PageSize;
+        entries = rows.Take(PageSize).ToArray();
+    });
+
+    private static bool Matches(AuditEntry row, string query) =>
+        ConsoleText.Contains(row.Action, query) || ConsoleText.Contains(row.UserDisplayName, query);
+}

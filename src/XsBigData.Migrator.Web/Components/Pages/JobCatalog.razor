@@ -1,0 +1,98 @@
+@page "/jobs/catalog"
+@attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inherits ConsolePageBase
+@inject JobConfigurationService Jobs
+@inject IDialogService Dialogs
+
+<PageTitle>作业清单 · XsBigData</PageTitle>
+<MudText Typo="Typo.h4" HtmlTag="h1" Class="console-title">作业清单</MudText>
+
+<DataTable TItem="JobDefinition" Title="控制库作业" Items="definitions" Loading="Loading" Error="@LoadError" Refresh="RefreshAsync" Search="Matches" EmptyText="控制库暂无作业。">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="JobDefinition" SortBy="@(row => row.JobKey)">作业</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobDefinition" SortBy="@(row => row.Kind)">类型</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobDefinition" SortBy="@(row => row.SourceTable ?? "")">源表</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobDefinition" SortBy="@(row => row.Enabled)">调度</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobDefinition" SortBy="@(row => row.Selected)">清单状态</MudTableSortLabel></MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="作业">@row.JobKey</MudTd>
+        <MudTd DataLabel="类型">@row.Kind</MudTd>
+        <MudTd DataLabel="源表">@(row.SourceTable ?? "—")</MudTd>
+        <MudTd DataLabel="调度"><StateChip Value="@(row.Enabled ? "enabled" : "disabled")" /></MudTd>
+        <MudTd DataLabel="清单状态">@if (IsOperator)
+            {
+                <MudCheckBox T="bool" Value="row.Selected" ValueChanged="@(selected => ChangeAsync(row, selected))"
+                             @key="(row.JobKey, selectionVersion)" Dense
+                             Label="@(row.Selected ? "已加入" : "未加入")"
+                             aria-label="@($"{row.JobKey} 清单状态")"
+                             Disabled="@(changing || Loading || !RendererInfo.IsInteractive)" Color="Color.Primary" />
+            }
+            else
+            {
+                @(row.Selected ? "已加入" : "未加入")
+            }</MudTd>
+    </RowTemplate>
+</DataTable>
+
+@code {
+    private IReadOnlyList<JobDefinition> definitions = [];
+    private bool changing;
+    private int selectionVersion;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await base.OnInitializedAsync();
+        await RefreshAsync();
+    }
+
+    private Task RefreshAsync() => LoadAsync(() => Jobs.ListDefinitionsAsync(includeUnselected: true, Ct), rows => definitions = rows);
+
+    private async Task ChangeAsync(JobDefinition row, bool selected)
+    {
+        if (changing || row.Selected == selected)
+        {
+            return;
+        }
+
+        changing = true;
+        try
+        {
+            await RunAsync(async () =>
+            {
+                if (!selected)
+                {
+                    var confirmed = await Dialogs.ShowMessageBoxAsync("移出作业清单", $"确认移出作业 {row.JobKey} 并停用其调度？",
+                        yesText: "确认移出", cancelText: "返回", options: new DialogOptions { CloseOnEscapeKey = true });
+                    if (confirmed != true || Ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                }
+
+                var changed = await Jobs.SetSelectionAsync(Actor, row, selected, interval: null, existingOnly: true, ct: Ct);
+                if (!Ct.IsCancellationRequested)
+                {
+                    if (changed)
+                    {
+                        Snackbar.Add(selected ? "已加入作业清单。" : "已移出作业清单。", Severity.Success);
+                        if (selected && !row.Enabled)
+                        {
+                            Snackbar.Add("该作业调度为停用，加入清单后仍不会运行；如需运行请在作业编辑页启用。", Severity.Info);
+                        }
+                    }
+
+                    await RefreshAsync();
+                }
+            });
+        }
+        finally
+        {
+            selectionVersion++;
+            changing = false;
+        }
+    }
+
+    private static bool Matches(JobDefinition row, string query) =>
+        ConsoleText.Contains(row.JobKey, query) || ConsoleText.Contains(row.Kind, query) || ConsoleText.Contains(row.SourceTable, query);
+}

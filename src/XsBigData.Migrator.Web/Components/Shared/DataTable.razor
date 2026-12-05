@@ -1,0 +1,63 @@
+@typeparam TItem
+
+@if (Error is not null)
+{
+    <MudAlert Severity="Severity.Error" Class="mb-2">@Error</MudAlert>
+}
+<MudTable T="TItem" Items="@(Error is null ? Items : [])" Filter="Matches" Loading="Loading"
+          Dense Hover Elevation="0" Breakpoint="Breakpoint.Sm" RowsPerPage="@PageSize" SortLabel="排序依据" Class="console-table">
+    <ToolBarContent>
+        <div class="console-table-toolbar">
+            <MudText Typo="Typo.h6" HtmlTag="h2">@Title</MudText>
+            <div class="console-table-controls">
+                @Toolbar
+                @if (Search is not null)
+                {
+                    <MudTextField T="string" @bind-Value="search" Immediate Label="筛选" aria-label="@($"筛选{Title}")"
+                                  Adornment="Adornment.Start" AdornmentIcon="@Icons.Material.Outlined.Search"
+                                  Variant="Variant.Outlined" Margin="Margin.Dense" Clearable Class="console-search" />
+                }
+                @if (Refresh.HasDelegate)
+                {
+                    <MudIconButton Icon="@Icons.Material.Outlined.Refresh" Color="Color.Primary"
+                                   aria-label="@($"刷新{Title}")" Disabled="@(Loading || !RendererInfo.IsInteractive)"
+                                   OnClick="Refresh" />
+                }
+            </div>
+        </div>
+    </ToolBarContent>
+    <HeaderContent>@HeaderContent</HeaderContent>
+    <RowTemplate Context="item">@RowTemplate(item)</RowTemplate>
+    <NoRecordsContent>
+        @if (Error is null)
+        {
+            <MudText Typo="Typo.body2">@(string.IsNullOrWhiteSpace(search) ? EmptyText : "没有匹配的记录。")</MudText>
+        }
+    </NoRecordsContent>
+    <PagerContent>
+        @if (!ServerPaged)
+        {
+            <MudTablePager PageSizeOptions="@(new[] { 10, 25, 50 })" RowsPerPageString="每页行数"
+                           InfoFormat="{first_item}–{last_item} / {all_items}" />
+        }
+    </PagerContent>
+</MudTable>
+
+@code {
+    [Parameter, EditorRequired] public string Title { get; set; } = "";
+    [Parameter, EditorRequired] public IEnumerable<TItem> Items { get; set; } = [];
+    [Parameter, EditorRequired] public RenderFragment HeaderContent { get; set; } = default!;
+    [Parameter, EditorRequired] public RenderFragment<TItem> RowTemplate { get; set; } = default!;
+    [Parameter] public RenderFragment? Toolbar { get; set; }
+    [Parameter] public Func<TItem, string, bool>? Search { get; set; }
+    [Parameter] public EventCallback Refresh { get; set; }
+    [Parameter] public bool Loading { get; set; }
+    [Parameter] public string? Error { get; set; }
+    [Parameter] public string EmptyText { get; set; } = "暂无记录。";
+    /// <summary>服务端已分页时的页大小:关闭表格自身分页器,避免两层分页叠加。</summary>
+    [Parameter] public bool ServerPaged { get; set; }
+    [Parameter] public int PageSize { get; set; } = 10;
+
+    private string? search;
+    private bool Matches(TItem item) => string.IsNullOrWhiteSpace(search) || Search?.Invoke(item, search.Trim()) != false;
+}

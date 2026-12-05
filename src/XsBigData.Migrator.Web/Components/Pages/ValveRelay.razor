@@ -1,0 +1,46 @@
+@page "/operations/valve"
+@attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inherits ConsolePageBase
+@inject XsBigData.Migrator.Control.Valve.ValveCommandRelayStore Store
+
+<PageTitle>阀门 Relay · XsBigData</PageTitle>
+<div class="console-heading">
+    <MudText Typo="Typo.h4" HtmlTag="h1">阀门 Relay</MudText>
+    <MudIconButton Icon="@Icons.Material.Outlined.Refresh" Color="Color.Primary" aria-label="刷新阀门 Relay"
+                   Disabled="@(Loading || !RendererInfo.IsInteractive)" OnClick="RefreshAsync" />
+</div>
+<LoadStatus Loading="Loading" Error="@LoadError" Retry="RefreshAsync" />
+@if (stats is not null && LoadError is null)
+{
+    <div class="console-metrics">
+        @foreach (var metric in Metrics(stats))
+        {
+            <MudPaper Outlined Class="pa-4">
+                <MudText Typo="Typo.body2" Color="@metric.Color">@metric.Label</MudText>
+                <MudText Typo="Typo.h5">@metric.Value</MudText>
+            </MudPaper>
+        }
+    </div>
+}
+
+@code {
+    private XsBigData.Migrator.Control.Valve.ValveRelayStats? stats;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await base.OnInitializedAsync();
+        await RefreshAsync();
+    }
+
+    private Task RefreshAsync() => LoadAsync(() => Store.GetStatsAsync(Ct), result => stats = result);
+
+    private static (string Label, string Value, Color Color)[] Metrics(XsBigData.Migrator.Control.Valve.ValveRelayStats stats) =>
+    [
+        ("待处理", ConsoleText.Number(stats.Pending), Color.Info),
+        ("待核对", ConsoleText.Number(stats.Unverified), Color.Warning),
+        ("已确认", ConsoleText.Number(stats.Confirmed), Color.Success),
+        ("失败", ConsoleText.Number(stats.Failed), Color.Error),
+        ("最老未确认记录", $"{stats.OldestSeconds:N1} 秒", Color.Default),
+        ("平均回执延迟", $"{stats.ReceiptLatencyAvg:N1} 秒", Color.Default),
+    ];
+}

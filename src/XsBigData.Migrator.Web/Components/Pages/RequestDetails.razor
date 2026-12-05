@@ -1,107 +1,147 @@
 @page "/requests/{Id:guid}"
 @attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inherits ConsolePageBase
 @inject RequestService Requests
 @inject JobConfigurationService Jobs
+@inject IDialogService Dialogs
 
-<p><a href="/">返回作业列表</a></p>
-@if (request is null)
+<PageTitle>请求详情 · XsBigData</PageTitle>
+<MudLink Href="/">返回作业列表</MudLink>
+<MudText Typo="Typo.h4" HtmlTag="h1" Class="console-title">请求详情</MudText>
+<LoadStatus Loading="Loading" Error="@LoadError" Retry="RefreshAsync" />
+@if (!Loading && LoadError is null)
 {
-    <h1>请求不存在</h1>
-}
-else
-{
-    <h1>请求详情</h1>
-    <dl class="panel detail">
-        <dt>请求编号</dt><dd><code>@request.RequestId</code></dd>
-        <dt>作业</dt><dd><a href="@($"/jobs/{Uri.EscapeDataString(request.JobKey)}/history")">@request.JobKey</a></dd>
-        @if (revision is not null)
-        {
-            <dt>修订 / 源世代</dt><dd>@revision.Revision / @revision.SourceEpoch</dd>
-            <dt>源表 / 模式</dt><dd>@(revision.SourceTable ?? "—") / @revision.Mode</dd>
-        }
-        <dt>状态</dt><dd><strong>@ConsoleText.Status(request.Status)</strong></dd>
-        <dt>来源</dt><dd>@request.TriggerSource</dd>
-        <dt>提交时间（北京时间）</dt><dd>@ConsoleText.Time(request.CreatedAt)</dd>
-        @if (request.QueueReason is { } reason)
-        {
-            <dt>等待原因</dt><dd>@ConsoleText.Error(reason, IsOperator)</dd>
-        }
-        @if (request.LastError is { } error)
-        {
-            <dt>执行原因</dt><dd>@ConsoleText.Error(error, IsOperator)</dd>
-        }
-    </dl>
-    <div class="actions">
-        <a href="@($"/requests/{Id:D}")">刷新状态</a>
-        @if (IsOperator && request.Status is ("queued" or "running"))
-        {
-            <form method="post" action="@($"/console/requests/{Id:D}/cancel")">
-                <AntiforgeryToken />
-                <button type="submit" class="secondary">取消请求</button>
-            </form>
-        }
-    </div>
-    <h2>执行尝试</h2>
-    @if (request.Attempts.Count == 0)
+    @if (request is null)
     {
-        <p>尚无执行尝试。</p>
+        <MudAlert Severity="Severity.Info">请求不存在</MudAlert>
     }
     else
     {
-        <div class="table-wrap">
-            <table>
-                <thead><tr><th>序号</th><th>Worker</th><th>状态</th><th>开始</th><th>结束</th><th>原因</th></tr></thead>
-                <tbody>
-                @foreach (var attempt in request.Attempts)
+        <MudPaper Outlined Class="console-panel mb-4">
+            <dl class="console-detail">
+                <dt>请求编号</dt><dd><code>@request.RequestId</code></dd>
+                <dt>作业</dt><dd><MudLink Href="@($"/jobs/{Uri.EscapeDataString(request.JobKey)}/history")">@request.JobKey</MudLink></dd>
+                @if (revision is not null)
                 {
-                    <tr><td>@attempt.AttemptNo</td><td>@attempt.WorkerInstance</td><td>@ConsoleText.Status(attempt.Status)</td>
-                        <td>@ConsoleText.Time(attempt.StartedAt)</td><td>@ConsoleText.Time(attempt.FinishedAt)</td>
-                        <td>@ConsoleText.Error(attempt.LastError, IsOperator)</td></tr>
+                    <dt>修订 / 源世代</dt><dd>@revision.Revision / @revision.SourceEpoch</dd>
+                    <dt>源表 / 模式</dt><dd>@(revision.SourceTable ?? "—") / @ConsoleText.Mode(revision.Mode)</dd>
                 }
-                </tbody>
-            </table>
-        </div>
-    }
-    <h2>已提交批次</h2>
-    @if (request.Batches.Count == 0)
-    {
-        <p>尚无已提交批次。</p>
-    }
-    else
-    {
-        <div class="table-wrap">
-            <table>
-                <thead><tr><th>批次编号</th><th>步骤 / 序号</th><th>输入范围</th><th>扫描</th><th>新增</th><th>更新</th><th>未变</th><th>隔离</th><th>检查点</th></tr></thead>
-                <tbody>
-                @foreach (var batch in request.Batches)
+                <dt>状态</dt><dd><StateChip Value="@request.Status" /></dd>
+                <dt>来源</dt><dd>@request.TriggerSource</dd>
+                <dt>提交时间（北京时间）</dt><dd>@ConsoleText.Time(request.CreatedAt)</dd>
+                @if (request.QueueReason is { } reason)
                 {
-                    <tr><td><code>@batch.BatchId</code></td><td>@batch.StepNo / @batch.SeqNo</td><td>@batch.InputFrom → @batch.InputTo</td>
-                        <td>@batch.ScannedRows</td><td>@batch.InsertedRows</td><td>@batch.UpdatedRows</td><td>@batch.UnchangedRows</td>
-                        <td>@batch.QuarantinedRows</td><td>@batch.CheckpointAfter</td></tr>
+                    <dt>等待原因</dt><dd>@ConsoleText.Error(reason, IsOperator)</dd>
                 }
-                </tbody>
-            </table>
-        </div>
+                @if (request.LastError is { } error)
+                {
+                    <dt>执行原因</dt><dd>@ConsoleText.Error(error, IsOperator)</dd>
+                }
+            </dl>
+            <div class="console-actions">
+                <MudButton OnClick="RefreshAsync" Color="Color.Primary" Disabled="@(canceling || !RendererInfo.IsInteractive)">刷新状态</MudButton>
+                @if (IsOperator && request.Status is ("queued" or "running"))
+                {
+                    <MudButton OnClick="CancelAsync" Color="Color.Error" Variant="Variant.Outlined"
+                               Disabled="@(canceling || !RendererInfo.IsInteractive)">取消请求</MudButton>
+                }
+            </div>
+        </MudPaper>
+
+<DataTable TItem="AttemptView" Title="执行尝试" Items="request.Attempts" EmptyText="尚无执行尝试。">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="AttemptView" SortBy="@(row => row.AttemptNo)">序号</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="AttemptView" SortBy="@(row => row.WorkerInstance)">Worker</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="AttemptView" SortBy="@(row => ConsoleText.State(row.Status))">状态</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="AttemptView" SortBy="@(row => row.StartedAt)">开始</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="AttemptView" SortBy="@(row => row.FinishedAt ?? DateTimeOffset.MinValue)">结束</MudTableSortLabel></MudTh>
+        <MudTh>原因</MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="序号">@row.AttemptNo</MudTd>
+        <MudTd DataLabel="Worker">@row.WorkerInstance</MudTd>
+        <MudTd DataLabel="状态"><StateChip Value="@row.Status" /></MudTd>
+        <MudTd DataLabel="开始" Class="console-time">@ConsoleText.Time(row.StartedAt)</MudTd>
+        <MudTd DataLabel="结束" Class="console-time">@ConsoleText.Time(row.FinishedAt)</MudTd>
+        <MudTd DataLabel="原因">@ConsoleText.Error(row.LastError, IsOperator)</MudTd>
+    </RowTemplate>
+</DataTable>
+
+<DataTable TItem="BatchView" Title="已提交批次" Items="request.Batches" EmptyText="尚无已提交批次。">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="BatchView" SortBy="@(row => row.BatchId)">批次编号</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="BatchView" SortBy="@(row => (row.StepNo, row.SeqNo))">步骤 / 序号</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="BatchView" SortBy="@(row => row.InputFrom)">输入范围</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="BatchView" SortBy="@(row => row.ScannedRows)">扫描</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="BatchView" SortBy="@(row => row.InsertedRows)">新增</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="BatchView" SortBy="@(row => row.UpdatedRows)">更新</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="BatchView" SortBy="@(row => row.UnchangedRows)">未变</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="BatchView" SortBy="@(row => row.QuarantinedRows)">隔离</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="BatchView" SortBy="@(row => row.CheckpointAfter)">检查点</MudTableSortLabel></MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="批次编号"><code>@row.BatchId</code></MudTd>
+        <MudTd DataLabel="步骤 / 序号">@row.StepNo / @row.SeqNo</MudTd>
+        <MudTd DataLabel="输入范围">@ConsoleText.Number(row.InputFrom) → @ConsoleText.Number(row.InputTo)</MudTd>
+        <MudTd DataLabel="扫描">@ConsoleText.Number(row.ScannedRows)</MudTd>
+        <MudTd DataLabel="新增">@ConsoleText.Number(row.InsertedRows)</MudTd>
+        <MudTd DataLabel="更新">@ConsoleText.Number(row.UpdatedRows)</MudTd>
+        <MudTd DataLabel="未变">@ConsoleText.Number(row.UnchangedRows)</MudTd>
+        <MudTd DataLabel="隔离">@ConsoleText.Number(row.QuarantinedRows)</MudTd>
+        <MudTd DataLabel="检查点">@ConsoleText.Number(row.CheckpointAfter)</MudTd>
+    </RowTemplate>
+</DataTable>
     }
 }
 
 @code {
     [Parameter] public Guid Id { get; set; }
-    [CascadingParameter] public HttpContext Http { get; set; } = default!;
     private RequestView? request;
     private RequestRevision? revision;
-    private bool IsOperator => Http.User.IsInRole("operator");
+    private bool canceling;
 
-    protected override async Task OnParametersSetAsync()
+    protected override Task OnParametersSetAsync() => RefreshAsync();
+
+    private Task RefreshAsync()
     {
-        request = await Requests.GetAsync(Id, Http.RequestAborted);
-        if (request is not null)
+        var id = Id;
+        return LoadAsync(async () =>
         {
-            revision = await Jobs.GetRequestRevisionAsync(Id, Http.RequestAborted);
+            var current = await Requests.GetAsync(id, Ct);
+            return (current, current is null ? null : await Jobs.GetRequestRevisionAsync(id, Ct));
+        }, result => (request, revision) = result);
+    }
+
+    private async Task CancelAsync()
+    {
+        if (canceling || request is not { } current)
+        {
+            return;
         }
-        else if (!Http.Response.HasStarted)
+
+        canceling = true;
+        try
         {
-            Http.Response.StatusCode = 404;
+            await RunAsync(async () =>
+            {
+                var confirmed = await Dialogs.ShowMessageBoxAsync("取消请求", $"确认取消作业 {current.JobKey} 的请求？运行中的请求将在批次边界停止。",
+                    yesText: "确认取消", cancelText: "返回", options: new DialogOptions { CloseOnEscapeKey = true });
+                if (confirmed != true || Id != current.RequestId || Ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var result = await Requests.CancelAsync(Actor, current.RequestId, Ct);
+                if (Id == current.RequestId && !Ct.IsCancellationRequested)
+                {
+                    Snackbar.Add($"请求状态已更新为{ConsoleText.State(result.Status)}。", Severity.Success);
+                    await RefreshAsync();
+                }
+            }, reloadOnConflict: RefreshAsync);
+        }
+        finally
+        {
+            canceling = false;
         }
     }
 }

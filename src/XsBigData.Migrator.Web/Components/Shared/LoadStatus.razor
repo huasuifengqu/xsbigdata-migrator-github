@@ -1,0 +1,15 @@
+@if (Loading)
+{
+    <MudProgressLinear Indeterminate Color="Color.Primary" aria-label="正在加载" Class="my-3" />
+}
+@if (Error is not null)
+{
+    <MudAlert Severity="Severity.Error" Class="my-3">@Error</MudAlert>
+    <MudButton OnClick="Retry" Disabled="@(!RendererInfo.IsInteractive || Loading)" Color="Color.Primary">重试</MudButton>
+}
+
+@code {
+    [Parameter] public bool Loading { get; set; }
+    [Parameter] public string? Error { get; set; }
+    [Parameter] public EventCallback Retry { get; set; }
+}

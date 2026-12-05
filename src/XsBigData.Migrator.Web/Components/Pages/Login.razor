@@ -1,37 +1,47 @@
 @page "/login"
 @attribute [AllowAnonymous]
+@inherits ConsolePageBase
 @inject ControlAccounts Accounts
 
-<section class="panel narrow">
-    @if (needsSetup)
+<PageTitle>登录 · XsBigData</PageTitle>
+<MudPaper Outlined Class="console-panel console-login">
+    <MudText Typo="Typo.h4" HtmlTag="h1" Class="mb-4">@(needsSetup ? "初始化管理员" : "登录")</MudText>
+    <LoadStatus Loading="Loading" Error="@LoadError" Retry="RefreshAsync" />
+    @if (!Loading && LoadError is null)
     {
-        <h1>初始化管理员</h1>
-        <form class="fields" method="post" action="/auth/setup">
-            <AntiforgeryToken />
-            <label>账号 <input name="username" autocomplete="username" required minlength="3" maxlength="100" /></label>
-            <label>显示名 <input name="displayName" required maxlength="100" /></label>
-            <label>密码 <input name="password" type="password" autocomplete="new-password" required minlength="8" /></label>
-            <button type="submit">初始化</button>
-        </form>
+        @if (needsSetup)
+        {
+            <form class="console-fields" method="post" action="/auth/setup" data-enhance="false">
+                <AntiforgeryToken />
+                <label>账号 <input disabled="@(!RendererInfo.IsInteractive)" name="username" autocomplete="username" required minlength="3" maxlength="100" /></label>
+                <label>显示名 <input disabled="@(!RendererInfo.IsInteractive)" name="displayName" required maxlength="100" /></label>
+                <label>密码 <input disabled="@(!RendererInfo.IsInteractive)" name="password" type="password" autocomplete="new-password" required minlength="@PasswordPolicy.MinLength" /></label>
+                <MudText Typo="Typo.caption">@PasswordPolicy.Describe()</MudText>
+                <MudButton Disabled="@(!RendererInfo.IsInteractive)" ButtonType="ButtonType.Submit" Color="Color.Primary" Variant="Variant.Filled">初始化</MudButton>
+            </form>
+        }
+        else
+        {
+            <form class="console-fields" method="post" action="/auth/login" data-enhance="false">
+                <AntiforgeryToken />
+                <input type="hidden" name="returnUrl" value="@ReturnUrl" />
+                <label>账号 <input disabled="@(!RendererInfo.IsInteractive)" name="username" autocomplete="username" required /></label>
+                <label>密码 <input disabled="@(!RendererInfo.IsInteractive)" name="password" type="password" autocomplete="current-password" required /></label>
+                <MudButton Disabled="@(!RendererInfo.IsInteractive)" ButtonType="ButtonType.Submit" Color="Color.Primary" Variant="Variant.Filled">登录</MudButton>
+            </form>
+        }
     }
-    else
-    {
-        <h1>登录</h1>
-        <form class="fields" method="post" action="/auth/login">
-            <AntiforgeryToken />
-            <input type="hidden" name="returnUrl" value="@ReturnUrl" />
-            <label>账号 <input name="username" autocomplete="username" required /></label>
-            <label>密码 <input name="password" type="password" autocomplete="current-password" required /></label>
-            <button type="submit">登录</button>
-        </form>
-    }
-</section>
+</MudPaper>
 
 @code {
-    [CascadingParameter] public HttpContext Http { get; set; } = default!;
     [SupplyParameterFromQuery] public string? ReturnUrl { get; set; }
     private bool needsSetup;
 
-    protected override async Task OnInitializedAsync() =>
-        needsSetup = await Accounts.NeedsSetupAsync(Http.RequestAborted);
+    protected override async Task OnInitializedAsync()
+    {
+        await base.OnInitializedAsync();
+        await RefreshAsync();
+    }
+
+    private Task RefreshAsync() => LoadAsync(() => Accounts.NeedsSetupAsync(Ct), result => needsSetup = result);
 }

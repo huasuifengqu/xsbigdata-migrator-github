@@ -1,0 +1,55 @@
+@inherits LayoutComponentBase
+
+<MudThemeProvider Theme="ConsoleTheme.Instance" />
+<MudPopoverProvider />
+<MudDialogProvider />
+<MudSnackbarProvider />
+
+<MudLayout>
+    <MudAppBar Elevation="0" Class="console-header">
+        <AuthorizeView>
+            <Authorized Context="auth">
+                <MudIconButton Icon="@Icons.Material.Filled.Menu" aria-label="切换控制台导航"
+                               aria-controls="console-navigation" aria-expanded="@drawerOpen.ToString().ToLowerInvariant()"
+                               OnClick="ToggleDrawer" />
+                <MudLink Href="/" Typo="Typo.h6" Color="Color.Inherit" Class="console-brand">XsBigData 同步控制台</MudLink>
+                <MudSpacer />
+                <MudText Typo="Typo.body2" Class="console-identity">@auth.User.Identity?.Name</MudText>
+                <form method="post" action="/auth/logout" data-enhance="false">
+                    <AntiforgeryToken />
+                    <MudButton ButtonType="ButtonType.Submit" Color="Color.Primary" Size="Size.Small">退出</MudButton>
+                </form>
+            </Authorized>
+            <NotAuthorized>
+                <MudLink Href="/" Typo="Typo.h6" Color="Color.Inherit" Class="console-brand">XsBigData 同步控制台</MudLink>
+            </NotAuthorized>
+        </AuthorizeView>
+    </MudAppBar>
+
+    <AuthorizeView>
+        <MudDrawer @bind-Open="drawerOpen" Variant="DrawerVariant.Responsive" Breakpoint="Breakpoint.Md"
+                   Elevation="0" Class="console-drawer">
+            <MudNavMenu id="console-navigation" aria-label="控制台导航" Class="pa-3">
+                <MudNavLink Href="/" Match="NavLinkMatch.All" Icon="@Icons.Material.Outlined.Dashboard">同步作业</MudNavLink>
+                <MudNavLink Href="/jobs/catalog" Icon="@Icons.Material.Outlined.Checklist">作业清单</MudNavLink>
+                <MudDivider Class="my-3" />
+                <MudNavLink Href="/operations/health" Icon="@Icons.Material.Outlined.MonitorHeart">作业健康</MudNavLink>
+                <MudNavLink Href="/operations/alerts" Icon="@Icons.Material.Outlined.Notifications">作业告警</MudNavLink>
+                <MudNavLink Href="/operations/valve" Icon="@Icons.Material.Outlined.SettingsInputComponent">阀门 Relay</MudNavLink>
+                <MudNavLink Href="/operations/audit" Icon="@Icons.Material.Outlined.ReceiptLong">审计日志</MudNavLink>
+                <MudNavLink Href="/operations/legacy-import" Icon="@Icons.Material.Outlined.FileUpload">旧配置导入</MudNavLink>
+                <MudDivider Class="my-3" />
+                <MudNavLink Href="/account/password" Icon="@Icons.Material.Outlined.Lock">修改密码</MudNavLink>
+            </MudNavMenu>
+        </MudDrawer>
+    </AuthorizeView>
+
+    <MudMainContent>
+        <main class="console-main">@Body</main>
+    </MudMainContent>
+</MudLayout>
+
+@code {
+    private bool drawerOpen = true;
+    private void ToggleDrawer() => drawerOpen = !drawerOpen;
+}

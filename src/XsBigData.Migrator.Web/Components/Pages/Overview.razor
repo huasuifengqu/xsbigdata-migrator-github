@@ -1,64 +1,94 @@
 @page "/"
 @attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inherits ConsolePageBase
 @inject JobConfigurationService Jobs
 @inject RequestService Requests
 
-<h1>同步作业</h1>
-@if (jobs.Count == 0)
-{
-    <p>尚未配置作业。请先导入旧作业配置。</p>
-}
-else
-{
-    <div class="table-wrap">
-        <table>
-            <thead><tr><th>作业</th><th>源表</th><th>模式</th><th>调度</th><th>修订 / 源世代</th><th>操作</th></tr></thead>
-            <tbody>
-                @foreach (var job in jobs)
-                {
-                    <tr>
-                        <td><strong>@job.JobKey</strong>@if (!string.IsNullOrEmpty(job.Note)) { <small>@job.Note</small> }</td>
-                        <td>@(job.SourceTable ?? "—")</td><td>@job.Mode</td>
-                        <td>@(job.Enabled ? $"{job.IntervalSeconds} 秒" : "停用")</td>
-                        <td>@job.Revision / @job.SourceEpoch</td>
-                        <td>
-                            <div class="actions">
-                                <a href="@($"/jobs/{Uri.EscapeDataString(job.JobKey)}/history")">历史</a>
-                                @if (Http.User.IsInRole("operator"))
-                                {
-                                    <a href="@($"/jobs/{job.JobId:D}/edit")">编辑</a>
-                                    @if (job.Enabled)
-                                    {
-                                        <form method="post" action="/console/requests" data-enhance="false">
-                                            <AntiforgeryToken />
-                                            <input type="hidden" name="jobKey" value="@job.JobKey" />
-                                            <input type="hidden" name="submissionKey" value="@submissionKeys[job.JobId]" />
-                                            <button type="submit">立即同步</button>
-                                        </form>
-                                    }
-                                }
-                            </div>
-                        </td>
-                    </tr>
-                }
-            </tbody>
-        </table>
-    </div>
-}
+<PageTitle>同步作业 · XsBigData</PageTitle>
+<MudText Typo="Typo.h4" HtmlTag="h1" Class="console-title">同步作业</MudText>
 
-<h2>最近请求</h2>
-<RequestList Items="requests" />
+<DataTable TItem="JobConfiguration" Title="作业列表" Items="jobs" Loading="Loading" Error="@LoadError" Refresh="RefreshAsync" Search="Matches" EmptyText="尚未配置作业。请先导入旧作业配置。">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="JobConfiguration" SortBy="@(row => row.JobKey)">作业</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobConfiguration" SortBy="@(row => row.SourceTable ?? "")">源表</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobConfiguration" SortBy="@(row => ConsoleText.Mode(row.Mode))">模式</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobConfiguration" SortBy="@(row => row.Enabled ? row.IntervalSeconds : 0)">调度</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="JobConfiguration" SortBy="@(row => row.Revision)">修订 / 源世代</MudTableSortLabel></MudTh>
+        <MudTh>操作</MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="作业"><div class="console-cell-stack"><strong>@row.JobKey</strong>@if (row.Note is { Length: > 0 }) { <small>@row.Note</small> }</div></MudTd>
+        <MudTd DataLabel="源表">@(row.SourceTable ?? "—")</MudTd>
+        <MudTd DataLabel="模式">@ConsoleText.Mode(row.Mode)</MudTd>
+        <MudTd DataLabel="调度"><div class="console-cell-stack"><StateChip Value="@(row.Enabled ? "enabled" : "disabled")" />
+            @if (row.Enabled) { <small>@row.IntervalSeconds 秒</small> }</div></MudTd>
+        <MudTd DataLabel="修订 / 源世代">@row.Revision / @row.SourceEpoch</MudTd>
+        <MudTd DataLabel="操作"><div class="console-actions">
+                <MudButton Href="@($"/jobs/{Uri.EscapeDataString(row.JobKey)}/history")" Size="Size.Small" Color="Color.Primary">历史</MudButton>
+                @if (IsOperator)
+                {
+                    <MudButton Href="@($"/jobs/{row.JobId:D}/edit")" Size="Size.Small" Color="Color.Primary">编辑</MudButton>
+                    @if (row.Enabled)
+                    {
+                        <MudButton OnClick="@(() => SubmitAsync(row))" Size="Size.Small" Color="Color.Primary" Variant="Variant.Filled"
+                                   Disabled="@(!RendererInfo.IsInteractive || submitting.Contains(row.JobId))">立即同步</MudButton>
+                    }
+                }
+            </div></MudTd>
+    </RowTemplate>
+</DataTable>
+
+<RequestList Items="requests" Loading="Loading" Error="@LoadError" />
 
 @code {
-    [CascadingParameter] public HttpContext Http { get; set; } = default!;
     private IReadOnlyList<JobConfiguration> jobs = [];
     private IReadOnlyList<RequestSummary> requests = [];
-    private Dictionary<Guid, Guid> submissionKeys = new();
+    private readonly Dictionary<Guid, Guid> submissionKeys = [];
+    private readonly HashSet<Guid> submitting = [];
 
     protected override async Task OnInitializedAsync()
     {
-        jobs = await Jobs.ListAsync(Http.RequestAborted);
-        submissionKeys = jobs.ToDictionary(job => job.JobId, _ => RequestId.New());
-        requests = await Requests.ListSummariesAsync(null, Http.RequestAborted);
+        await base.OnInitializedAsync();
+        await RefreshAsync();
     }
+
+    private Task RefreshAsync() => LoadAsync(
+        async () => (await Jobs.ListAsync(Ct), await Requests.ListSummariesAsync(null, Ct)),
+        result => (jobs, requests) = result);
+
+    private async Task SubmitAsync(JobConfiguration job)
+    {
+        if (!submitting.Add(job.JobId))
+        {
+            return;
+        }
+
+        if (!submissionKeys.TryGetValue(job.JobId, out var key))
+        {
+            submissionKeys[job.JobId] = key = RequestId.New();
+        }
+
+        try
+        {
+            await RunAsync(async () =>
+            {
+                var accepted = await Requests.SubmitAsync(Actor,
+                    new SubmitRequest(job.JobKey, key.ToString("D")), TriggerSource.Web, Ct);
+                submissionKeys[job.JobId] = RequestId.New();
+                if (!Ct.IsCancellationRequested)
+                {
+                    Snackbar.Add("同步请求已提交。", Severity.Success);
+                    Navigation.NavigateTo($"/requests/{accepted.RequestId:D}");
+                }
+            });
+        }
+        finally
+        {
+            submitting.Remove(job.JobId);
+        }
+    }
+
+    private static bool Matches(JobConfiguration row, string query) =>
+        ConsoleText.Contains(row.JobKey, query) || ConsoleText.Contains(row.SourceTable, query)
+        || ConsoleText.Contains(row.Note, query) || ConsoleText.Contains(ConsoleText.Mode(row.Mode), query);
 }

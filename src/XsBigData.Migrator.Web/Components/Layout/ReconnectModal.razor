@@ -1,0 +1,17 @@
+@* 特性利用审查 #18(2026-09-10):断线重连提示组件(Blazor Web App 模板先例)——
+   InteractiveServer 电路断开后,此前无任何 UI 提示(页面静默失联),用户只能靠 F5 试探。
+   框架会在 #components-reconnect-modal 上轮换状态 class:
+   components-reconnect-show(重连中)/ -hide(已恢复)/ -failed(重试耗尽)/ -rejected(被服务端拒绝) *@
+<div id="components-reconnect-modal" class="components-reconnect-hide">
+    <div class="show" role="status">
+        <span>与服务器的连接已断开，正在重连…</span>
+    </div>
+    <div class="failed" role="alert">
+        <span>重连失败。</span>
+        <button type="button" class="components-reconnect-btn" onclick="Blazor.reconnect()">重试</button>
+    </div>
+    <div class="rejected" role="alert">
+        <span>连接已失效，请刷新页面。</span>
+        <button type="button" class="components-reconnect-btn" onclick="location.reload()">刷新</button>
+    </div>
+</div>

@@ -1,51 +1,63 @@
 @page "/jobs/{Key}/history"
 @attribute [Authorize(Policy = AppPolicies.Viewer)]
+@inherits ConsolePageBase
 @inject JobConfigurationService Jobs
 @inject RequestService Requests
 
-<p><a href="/">返回作业列表</a></p>
-<h1>@JobKey 运行历史</h1>
-<h2>持久请求</h2>
-<RequestList Items="requests" />
-<h2>旧版运行</h2>
-@if (runs.Count == 0)
+<PageTitle>运行历史 · XsBigData</PageTitle>
+<MudLink Href="/">返回作业列表</MudLink>
+<MudText Typo="Typo.h4" HtmlTag="h1" Class="console-title">@JobKey 运行历史</MudText>
+<RequestList Title="持久请求" Items="requests" Loading="Loading" Error="@LoadError" />
+
+<DataTable TItem="LegacyRun" Title="旧版运行" Items="runs" Loading="Loading" Error="@LoadError" Refresh="RefreshAsync" Search="Matches" EmptyText="暂无旧版运行记录。">
+    <HeaderContent>
+        <MudTh><MudTableSortLabel T="LegacyRun" SortBy="@(row => row.Id)">原编号</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="LegacyRun" SortBy="@(row => row.StartedAt ?? DateTimeOffset.MinValue)">开始</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="LegacyRun" SortBy="@(row => row.FinishedAt ?? DateTimeOffset.MinValue)">结束</MudTableSortLabel></MudTh>
+        <MudTh><MudTableSortLabel T="LegacyRun" SortBy="@(row => ConsoleText.State(row.Status))">状态</MudTableSortLabel></MudTh>
+        <MudTh>水位前后</MudTh>
+        <MudTh>扫描 / 新增 / 跳过 / 隔离</MudTh>
+        <MudTh>原因</MudTh>
+    </HeaderContent>
+    <RowTemplate Context="row">
+        <MudTd DataLabel="原编号">@row.Id</MudTd>
+        <MudTd DataLabel="开始" Class="console-time">@ConsoleText.Time(row.StartedAt)</MudTd>
+        <MudTd DataLabel="结束" Class="console-time">@ConsoleText.Time(row.FinishedAt)</MudTd>
+        <MudTd DataLabel="状态"><StateChip Value="@row.Status" /></MudTd>
+        <MudTd DataLabel="水位前后">@ConsoleText.Number(row.WatermarkBefore) → @ConsoleText.Number(row.WatermarkAfter)</MudTd>
+        <MudTd DataLabel="扫描 / 新增 / 跳过 / 隔离">@ConsoleText.Number(row.Scanned) / @ConsoleText.Number(row.Inserted) / @ConsoleText.Number(row.Skipped) / @ConsoleText.Number(row.Quarantined)</MudTd>
+        <MudTd DataLabel="原因">@ConsoleText.Error(row.Error, IsOperator)</MudTd>
+    </RowTemplate>
+</DataTable>
+@if (!Loading && LoadError is null)
 {
-    <p>暂无旧版运行记录。</p>
-}
-else
-{
-    <div class="table-wrap">
-        <table>
-            <thead><tr><th>原编号</th><th>开始</th><th>结束</th><th>状态</th><th>水位前后</th><th>扫描 / 新增 / 跳过 / 隔离</th><th>原因</th></tr></thead>
-            <tbody>
-            @foreach (var run in runs)
-            {
-                <tr><td>@run.Id</td><td>@ConsoleText.Time(run.StartedAt)</td><td>@ConsoleText.Time(run.FinishedAt)</td><td>@ConsoleText.Status(run.Status)</td>
-                    <td>@run.WatermarkBefore → @run.WatermarkAfter</td>
-                    <td>@Number(run.Scanned) / @Number(run.Inserted) / @Number(run.Skipped) / @Number(run.Quarantined)</td>
-                    <td>@ConsoleText.Error(run.Error, Http.User.IsInRole("operator"))</td></tr>
-            }
-            </tbody>
-        </table>
-    </div>
+    @if (Before is not null)
+    {
+        <MudButton Href="@($"/jobs/{Uri.EscapeDataString(JobKey)}/history")" Color="Color.Primary">最新运行</MudButton>
+    }
     @if (runs.Count == 50)
     {
-        <p><a href="@($"/jobs/{Uri.EscapeDataString(JobKey)}/history?before={runs[^1].Id}")">更早的运行</a></p>
+        <MudButton Href="@($"/jobs/{Uri.EscapeDataString(JobKey)}/history?before={runs[^1].Id}")" Color="Color.Primary">更早的运行</MudButton>
     }
 }
 
 @code {
     [Parameter] public string Key { get; set; } = "";
     [SupplyParameterFromQuery] public long? Before { get; set; }
-    [CascadingParameter] public HttpContext Http { get; set; } = default!;
     private string JobKey => Uri.UnescapeDataString(Key);
     private IReadOnlyList<LegacyRun> runs = [];
     private IReadOnlyList<RequestSummary> requests = [];
-    private static string Number(long? value) => value?.ToString() ?? "—";
 
-    protected override async Task OnParametersSetAsync()
+    protected override Task OnParametersSetAsync() => RefreshAsync();
+
+    private Task RefreshAsync()
     {
-        requests = await Requests.ListSummariesAsync(JobKey, Http.RequestAborted);
-        runs = await Jobs.ListLegacyRunsAsync(JobKey, Before ?? long.MaxValue, Http.RequestAborted);
+        var key = JobKey;
+        var before = Before ?? long.MaxValue;
+        return LoadAsync(async () => (await Requests.ListSummariesAsync(key, Ct), await Jobs.ListLegacyRunsAsync(key, before, Ct)),
+            result => (requests, runs) = result);
     }
+
+    private static bool Matches(LegacyRun row, string query) =>
+        ConsoleText.Contains(ConsoleText.State(row.Status), query) || ConsoleText.Contains(row.Id.ToString(), query);
 }
