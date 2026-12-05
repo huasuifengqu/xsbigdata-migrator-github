@@ -8,6 +8,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UserSecretsId>0c5f72f1-3922-4ad0-a16a-e0028c0b64f4</UserSecretsId>
+    <!-- 旧控制台退役后本宿主不再提供网页:关闭内置 ASP.NET Core 静态资产,
+         让 _framework 由 XsBigData.Migrator.Web 单独贡献,避免资产键重复(MSB4018)。 -->
+    <RequiresAspNetWebAssets>false</RequiresAspNetWebAssets>
   </PropertyGroup>
 
   <ItemGroup>

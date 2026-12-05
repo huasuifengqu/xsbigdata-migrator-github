@@ -7,9 +7,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
     <BlazorDisableThrowNavigationException>true</BlazorDisableThrowNavigationException>
-    <!-- 本项目引用同为 Web SDK 的根宿主,框架资产会重复;关闭内置 ASP.NET Core 静态资产,
-         否则 DiscoverPrecompressedAssets 报 _framework/blazor.web.js 资产键重复(MSB4018)。 -->
-    <RequiresAspNetWebAssets>false</RequiresAspNetWebAssets>
   </PropertyGroup>
 
   <ItemGroup>
