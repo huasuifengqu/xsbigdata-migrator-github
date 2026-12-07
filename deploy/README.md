@@ -121,6 +121,8 @@ sudo systemctl edit xsbigdata-migrator-worker
 
 升级已有部署时，重新应用 `scripts/control/roles.sql` 中的角色授权，使 `migrator_web` 可以更新作业的 `selected` 列。可在角色核对时用 `has_column_privilege('migrator_web', 'control.job', 'selected', 'UPDATE')` 验证授权。
 
+本次阀控升级先应用控制库迁移 `014_preserve_valve_adjudication`，再启动新版本 Relay。它保留已裁定的命令结论和设备开关态，同时登记迟到回执。
+
 Web 的 Data Protection 密钥目录固定为 `/var/lib/xsbigdata-migrator/web/keys`，权限过宽时 Web 会拒绝启动；迁移或重装不得删除该目录。指标默认零网络行为，配置 `Control__OtlpEndpoint` 后经 OTLP 外发。
 
 ## 7. 启动与验收

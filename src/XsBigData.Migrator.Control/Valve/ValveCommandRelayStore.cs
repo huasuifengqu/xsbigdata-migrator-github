@@ -223,7 +223,8 @@ public sealed class ValveCommandRelayStore(
                 finish.Parameters.AddWithValue(intent.IntentId);
                 finish.Parameters.AddWithValue(token.Value);
                 finish.Parameters.AddWithValue(legacyLogId);
-                await finish.ExecuteScalarAsync(ct);
+                if (await finish.ExecuteScalarAsync(ct) is not true)
+                    continue; // 相同老库日志已由另一轮落账
 
                 sent++;
                 MigratorMetrics.RecordValveDispatch(intent.Mode, "sent");
@@ -364,6 +365,7 @@ public sealed class ValveCommandRelayStore(
             }
 
             var executedAt = ToOffset(row.ExecuteTime);
+            string? receiptStatus;
             await using (var complete = new NpgsqlCommand(
                              "SELECT control.complete_valve_receipt($1, $2, $3, $4)", pg))
             {
@@ -371,7 +373,7 @@ public sealed class ValveCommandRelayStore(
                 complete.Parameters.AddWithValue(row.Id);
                 complete.Parameters.AddWithValue(row.Result);
                 complete.Parameters.AddWithValue((object?)executedAt ?? DBNull.Value);
-                await complete.ExecuteNonQueryAsync(ct);
+                receiptStatus = (string?)await complete.ExecuteScalarAsync(ct);
             }
 
             confirmed++;
@@ -384,7 +386,11 @@ public sealed class ValveCommandRelayStore(
                 }
             }
 
-            logger.LogInformation("命令 {LogId} 回执已落账:结果 {Result}", intent.ControlLogId, row.Result);
+            if (receiptStatus == "recorded-only")
+                logger.LogInformation("命令 {LogId} 已结束，迟到回执结果 {Result} 仅登记到 Relay",
+                    intent.ControlLogId, row.Result);
+            else
+                logger.LogInformation("命令 {LogId} 回执已落账:结果 {Result}", intent.ControlLogId, row.Result);
         }
 
         return confirmed;

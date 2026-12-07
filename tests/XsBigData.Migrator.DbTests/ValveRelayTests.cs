@@ -198,6 +198,52 @@ public sealed class ValveRelayTests
     }
 
     [Fact]
+    public async Task 人工裁定后的迟到回执只登记Relay()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var env = await ValveEnv.CreateAsync();
+        var logId = await env.SeedCommandAsync("AC-OPEN");
+        await env.Store.CreateIntentsAsync("idempotent", ct);
+        await env.Store.DispatchAsync(ct);
+        await using var conn = await env.Pg.OpenAsync();
+        await using (var adjudicate = new NpgsqlCommand("""
+            UPDATE control_logs
+            SET execute_result = '7', executed_at = TIMESTAMP '2026-12-08 09:00:00',
+                dispatch_hold_reason = NULL
+            WHERE id = $1
+            """, conn))
+        {
+            adjudicate.Parameters.AddWithValue(logId);
+            Assert.Equal(1, await adjudicate.ExecuteNonQueryAsync(ct));
+        }
+
+        await env.SimulateCollectorAsync(logId, "1");
+        Assert.Equal(1, await env.Store.CollectReceiptsAsync(ct));
+
+        await using (var duplicateFinish = new NpgsqlCommand("""
+            SELECT control.finish_valve_dispatch(intent_id, send_token, legacy_log_id)
+            FROM control.valve_dispatch_intent WHERE control_log_id = $1
+            """, conn))
+        {
+            duplicateFinish.Parameters.AddWithValue(logId);
+            Assert.False((bool)(await duplicateFinish.ExecuteScalarAsync(ct))!);
+        }
+        Assert.Equal("confirmed", await env.IntentStateAsync(logId));
+
+        await using var read = new NpgsqlCommand("""
+            SELECT l.execute_result, l.executed_at, d.on_off
+            FROM control_logs l JOIN control_devices d ON l.device_id = d.id
+            WHERE l.id = $1
+            """, conn);
+        read.Parameters.AddWithValue(logId);
+        await using var row = await read.ExecuteReaderAsync(ct);
+        Assert.True(await row.ReadAsync(ct));
+        Assert.Equal("7", row.GetString(0));
+        Assert.Equal(new DateTime(2026, 12, 8, 9, 0, 0), row.GetDateTime(1));
+        Assert.False(row.GetBoolean(2));
+    }
+
+    [Fact]
     public async Task N减一主系统_缺少派发状态列仍可派发()
     {
         await using var env = await ValveEnv.CreateAsync();
