@@ -44,6 +44,13 @@
     <Compile Remove="src\**" />
     <Content Remove="src\**" />
     <None Remove="src\**" />
+    <!-- 发布物不参与内容收集：根工程就是 legacy-relay 宿主，publish 时 SDK 会把非 bin/obj 的
+         json 当 Content 递归带走。而 deploy/publish.sh 的输出目录在 artifacts/ 下，若不排除，
+         先发布的宿主会被后发布的宿主再套一层（artifacts/<bundle>/legacy-relay/artifacts/...），
+         归档条目呈指数级自我嵌套。 -->
+    <Compile Remove="artifacts\**" />
+    <Content Remove="artifacts\**" />
+    <None Remove="artifacts\**" />
   </ItemGroup>
 
   <ItemGroup>
