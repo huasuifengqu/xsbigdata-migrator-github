@@ -39,15 +39,44 @@
 
 ## 3. 构建与发布
 
-在仓库根执行：
+在仓库根执行（工作树必须干净，发布包对应一个可复现的提交）：
 
 ```bash
-./deploy/publish.sh
-# 或指定输出目录
-./deploy/publish.sh /tmp/xsbigdata-migrator-20261204
+./deploy/publish.sh                              # 五个宿主 + 判据 + 归档
+./deploy/publish.sh --runtime linux-x64          # 指定 RID（框架依赖发布）
+./deploy/publish.sh --out /tmp/xsbigdata-migrator-20261204
 ```
 
-产物包含五个子目录、`VERSION`、`README.md` 与 `deploy/`，并生成同名 `.tar.gz`。发布包只含二进制与配置样例，不含任何口令。
+可选参数：`--skip-publish`（复用已暂存的五个宿主，只重跑判据/清单/归档）、`--no-archive`（只产出暂存树）、
+`--allow-dirty`（放宽“工作树必须干净”）、`--keep-stage`（判据失败时保留暂存树供排查）。`--help` 速查。
+
+产物包含五个子目录、`deploy/`、`VERSION`、`README.md` 与 `RELEASE-MANIFEST.json`
+（逐文件 sha256 + 提交号 + 运行时），并生成同名 `.tar.gz` 与 `.sha256`。
+
+### 3.1 三条判据（任一红即不出包）
+
+| 判据 | 拦什么 |
+| --- | --- |
+| 白名单来源 | 只收 `dotnet publish` 输出、`deploy/`、`VERSION` 与 README，不从工作区拷散件 |
+| 路径黑名单 | 隐藏文件/目录、`appsettings.Production.json`、`dbsecret.bin`、`*.pem/.pfx/.key`、`*.pdb`、`*.cs`、`migrator.db`、`bin/`（`deploy/bin/` 除外，那是运维包装器） |
+| 内容扫描 | 本机凭据真值比对（取 `appsettings.Production.json` 与 `*.local.json` 里的口令当 needle）、连接串口令段/配置键字面量/私钥块/Bearer、DataProtection 密文头 |
+
+`dotnet publish` 默认会把 `appsettings.Production.json` 拷进发布面，脚本会**剔除**它并记入日志
+（不报红）：生产配置按第 6 节在目标机 `/etc/xsbigdata-migrator/*.env` 准备。归档前权限统一归一
+（目录 755、文件 644、`*.sh` 与 `deploy/{bin,scripts}/*` 755，属主 0/0），`tar -tzf` 的条目清单与
+权限位再复核一遍。发布包只含二进制与配置样例，不含任何口令。
+
+### 3.2 两条构建约束（实测踩过）
+
+- **输出目录不能落进内容收集面**。根工程 `XsBigData.Migrator.csproj` 就是 `legacy-relay` 宿主，
+  `dotnet publish` 会把非 `bin/obj` 的 json 当 `Content` 递归带走。脚本默认输出到 `artifacts/`，
+  所以根工程显式 `Remove` 了 `artifacts\**`；路径黑名单也把 `artifacts`、`release` 列为拒绝段——
+  产物里一旦再出现这两个段，就是「后发布的宿主把先发布的宿主又套了一层」的自我嵌套
+  （曾出现 212/420 条目全是嵌套、最深 15 层）。
+- **`NETSDK1152` 不是脏包**。五个宿主都经 `Control` 间接引用根工程，RID 化构建会同时产出
+  `bin/<cfg>/<tfm>/` 与 `bin/<cfg>/<tfm>/<rid>/` 两份 `runtimeconfig.json`，内容逐字节相同（本仓已核对
+  540 字节 `diff` 为空），SDK 只是保守判冲突。脚本传 `-p:ErrorOnDuplicatePublishOutputFiles=false`；
+  真正的重复路径仍由第 ⑤ 步的归档条目复核兜底，不是关掉检查了事。
 
 ## 4. 安装与版本切换
 
