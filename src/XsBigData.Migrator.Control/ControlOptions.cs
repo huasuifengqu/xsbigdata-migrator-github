@@ -50,6 +50,8 @@ public sealed record ControlOptions
     /// <summary>传感器活表所在库(默认老库现役库)。</summary>
     public string LegacySensorDatabase { get; init; } = "kyzhty_new";
 
+    public bool SyncDeviceOnlineState { get; init; }
+
     /// <summary>传感器活表表名。</summary>
     public string LegacySensorTable { get; init; } = "yw_c_sensordata_tbl";
 

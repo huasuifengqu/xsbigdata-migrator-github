@@ -31,7 +31,7 @@ public sealed class SensorMapExecutor(ControlOptions options, BatchCoordinator b
         }
 
         var next = checked(request.Checkpoint + 1);
-        await batches.EnsurePlanAsync(request, 1, 1, request.Checkpoint, next, "sensor-map-v1", ct);
+        await batches.EnsurePlanAsync(request, 1, 1, request.Checkpoint, next, "sensor-map-v2", ct);
         var result = await batches.ExecuteAsync(batchId, request, next, null, null,
             (conn, tx, token) => ApplyAsync(conn, tx, legacy, token), ct);
         return ExecutorOutcome.Succeeded(result.Counts);
@@ -40,24 +40,44 @@ public sealed class SensorMapExecutor(ControlOptions options, BatchCoordinator b
     private static async Task<BatchCounts> ApplyAsync(NpgsqlConnection conn, NpgsqlTransaction tx,
         List<Device> legacy, CancellationToken ct)
     {
-        var modern = new Dictionary<string, int?>(StringComparer.OrdinalIgnoreCase);
-        await using (var read = new NpgsqlCommand("SELECT id, code FROM sensors", conn, tx))
+        var byLegacyId = new Dictionary<long, int>();
+        var byCode = new Dictionary<string, int?>(StringComparer.OrdinalIgnoreCase);
+        await using (var read = new NpgsqlCommand("SELECT id, code, legacy_id FROM sensors", conn, tx))
         await using (var row = await read.ExecuteReaderAsync(ct))
         {
             while (await row.ReadAsync(ct))
             {
                 var code = row.GetString(1).Trim();
-                if (!modern.TryAdd(code, row.GetInt32(0)))
+                var sensorId = row.GetInt32(0);
+                if (!row.IsDBNull(2))
                 {
-                    modern[code] = null;
+                    byLegacyId.Add(row.GetInt64(2), sensorId);
+                }
+
+                // 已绑定老 ID 的测点不能再按编码借给另一台设备。
+                if (!byCode.TryAdd(code, row.IsDBNull(2) ? sensorId : null))
+                {
+                    byCode[code] = null;
                 }
             }
         }
 
-        var matches = legacy.Where(device => device.Code.Length > 0 && modern.GetValueOrDefault(device.Code).HasValue).ToArray();
-        var ids = matches.Select(device => device.Id).ToArray();
-        var codes = matches.Select(device => device.Code).ToArray();
-        var sensors = matches.Select(device => modern[device.Code]!.Value).ToArray();
+        var matches = new List<(Device Device, int SensorId)>();
+        foreach (var device in legacy)
+        {
+            if (byLegacyId.TryGetValue(device.Id, out var linked))
+            {
+                matches.Add((device, linked));
+            }
+            else if (device.Code.Length > 0 && byCode.GetValueOrDefault(device.Code) is int fallback)
+            {
+                matches.Add((device, fallback));
+            }
+        }
+
+        var ids = matches.Select(m => m.Device.Id).ToArray();
+        var codes = matches.Select(m => m.Device.Code).ToArray();
+        var sensors = matches.Select(m => m.SensorId).ToArray();
         const string insertSql = """
             INSERT INTO legacy_mirror.legacy_device_map (legacy_device_id, legacy_code, sensor_id, source)
             SELECT m.id, m.code, m.sensor, 'auto' FROM unnest($1::bigint[], $2::text[], $3::integer[]) AS m(id, code, sensor)
@@ -72,6 +92,14 @@ public sealed class SensorMapExecutor(ControlOptions options, BatchCoordinator b
             """;
         var inserted = await WriteAsync(insertSql);
         var updated = await WriteAsync(updateSql);
+        // 旧版可能把已删除的同码设备绑到了在用测点。只撤销本轮已核实归属冲突的自动映射。
+        await using var unlink = new NpgsqlCommand("""
+            DELETE FROM legacy_mirror.legacy_device_map d USING sensors s
+            WHERE d.source = 'auto' AND d.legacy_device_id = ANY($1)
+              AND d.sensor_id = s.id AND s.legacy_id <> d.legacy_device_id
+            """, conn, tx);
+        unlink.Parameters.AddWithValue(legacy.Select(d => d.Id).ToArray());
+        updated += await unlink.ExecuteNonQueryAsync(ct);
         return new BatchCounts(legacy.Count, inserted, updated, legacy.Count - inserted - updated, 0);
 
         async Task<int> WriteAsync(string sql)

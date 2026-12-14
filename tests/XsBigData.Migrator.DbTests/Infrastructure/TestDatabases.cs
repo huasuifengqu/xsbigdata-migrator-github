@@ -306,6 +306,7 @@ public static class TestSchema
             CREATE TABLE IF NOT EXISTS sensors (
                 id   integer PRIMARY KEY,
                 code text NOT NULL UNIQUE,
+                legacy_id bigint UNIQUE,
                 name text
             );
 

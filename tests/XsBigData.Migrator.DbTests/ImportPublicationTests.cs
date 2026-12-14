@@ -21,18 +21,33 @@ public sealed class ImportPublicationTests
         await ExecuteAsync(conn, """
             INSERT INTO bases (name, state, sort_order, create_time, legacy_id)
             VALUES ('already-mapped outside base', true, 0, '2020-01-01', 99);
+            UPDATE legacy_mirror.yw_d_commnication_tbl SET longitude='120.48', latitude='31.66' WHERE id=51;
+            UPDATE legacy_mirror.yw_d_camera_tbl SET longitude='NaN', latitude='31.50' WHERE id=91;
+            UPDATE legacy_mirror.yw_d_controller_tbl SET longitude='0', latitude='0' WHERE id=81;
             """);
         var db = await CliCommandTests.PrepareAsync(pg);
         await using var worker = Start(pg, source: null, "catalog");
         var first = await SuccessAsync(db, await QueueAsync(pg, "seed-catalog", "first"));
-        Assert.Equal(11L, Assert.Single(first.Batches).InsertedRows);
+        Assert.Equal(13L, Assert.Single(first.Batches).InsertedRows);
+        Assert.Equal("V-1/11:v-1-L82/18", await ReadAsync<string>(conn, """
+            SELECT string_agg(d.code || '/' || b.legacy_id, ':' ORDER BY d.legacy_id)
+            FROM control_devices d JOIN bases b ON b.id = d.source_base_id
+            """));
+        Assert.Equal("S-1:s-1-L72", await ReadAsync<string>(conn, """
+            SELECT string_agg(code, ':' ORDER BY legacy_id) FROM sensors WHERE legacy_id IN (71,72)
+            """));
         Assert.Equal(9L, await ReadAsync<long>(conn, "SELECT count(DISTINCT target_table) FROM control.import_publication_step"));
+        Assert.True(await ReadAsync<bool>(conn, """
+            SELECT (SELECT longitude=120.48 AND latitude=31.66 FROM comm_devices WHERE legacy_id=51)
+              AND (SELECT longitude IS NULL AND latitude IS NULL FROM cameras WHERE legacy_id=91)
+              AND (SELECT longitude IS NULL AND latitude IS NULL FROM control_devices WHERE legacy_id=81)
+            """));
         var identity = await ReadAsync<string>(conn, CatalogIds);
         Assert.Equal(0L, await ReadAsync<long>(conn, """
             SELECT count(*) FROM (SELECT legacy_id FROM plots UNION ALL SELECT legacy_id FROM comm_devices
                 UNION ALL SELECT legacy_id FROM dvrs UNION ALL SELECT legacy_id FROM sensors
                 UNION ALL SELECT legacy_id FROM cameras UNION ALL SELECT legacy_id FROM control_devices) t
-            WHERE legacy_id IN (22,52,62,72,73,82,92)
+            WHERE legacy_id IN (22,52,62,73,80,83,92)
             """));
         Assert.Equal(0L, await ReadAsync<long>(conn, "SELECT count(*) FROM bases WHERE legacy_id=24"));
         Assert.Equal("Water(32):Water:disabled-model:camera-disabled", await ReadAsync<string>(conn, """
@@ -51,6 +66,7 @@ public sealed class ImportPublicationTests
             UPDATE dvrs SET password_enc='manual-encrypted' WHERE legacy_id=61;
             UPDATE sensors SET alert_enabled=false WHERE legacy_id=71;
             UPDATE cameras SET latitude=31.4 WHERE legacy_id=91;
+            UPDATE legacy_mirror.yw_d_camera_tbl SET longitude='120.55', latitude='31.50' WHERE id=91;
             UPDATE legacy_mirror.yo_companyinfo_tbl SET name='renamed-base' WHERE id=11;
             UPDATE legacy_mirror.yw_d_sensor_tbl SET name='renamed-sensor' WHERE id=71;
             """);
@@ -63,11 +79,25 @@ public sealed class ImportPublicationTests
                            AND create_time='2000-01-01' FROM bases WHERE legacy_id=11)
                AND (SELECT password_enc='manual-encrypted' FROM dvrs WHERE legacy_id=61)
                AND (SELECT name='renamed-sensor' AND NOT alert_enabled FROM sensors WHERE legacy_id=71)
-               AND (SELECT latitude=31.4 FROM cameras WHERE legacy_id=91)
+               AND (SELECT latitude=31.4 AND longitude IS NULL FROM cameras WHERE legacy_id=91)
             """));
         var unchanged = Assert.Single((await SuccessAsync(db, await QueueAsync(pg, "seed-catalog", "same-input"))).Batches);
         Assert.Equal(0L, unchanged.InsertedRows + unchanged.UpdatedRows);
         Assert.Equal(identity, await ReadAsync<string>(conn, CatalogIds));
+        await ExecuteAsync(conn, """
+            UPDATE legacy_mirror.yw_d_controller_tbl SET isonline=1, onoff='0' WHERE id=81;
+            UPDATE legacy_mirror.yw_d_sensor_tbl SET isonline=1 WHERE id=72;
+            """);
+        await using var tx = await conn.BeginTransactionAsync();
+        Assert.Equal(1, await CatalogSeeder.RefreshOnlineStateAsync(conn, tx, "yw_d_controller_tbl", default));
+        Assert.Equal(0, await CatalogSeeder.RefreshOnlineStateAsync(conn, tx, "yw_d_controller_tbl", default));
+        Assert.Equal(1, await CatalogSeeder.RefreshOnlineStateAsync(conn, tx, "yw_d_sensor_tbl", default));
+        await tx.CommitAsync();
+        Assert.True(await ReadAsync<bool>(conn, """
+            SELECT (SELECT online_state=1 AND on_off FROM control_devices WHERE legacy_id=81)
+               AND (SELECT online_state=3 FROM control_devices WHERE legacy_id=82)
+               AND (SELECT online_state=1 FROM sensors WHERE legacy_id=72)
+            """));
     }
 
     [Fact]

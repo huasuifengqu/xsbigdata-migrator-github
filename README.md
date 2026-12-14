@@ -64,7 +64,7 @@ Docker MySQL 5.7.44 / PostgreSQL 18.7 夹具验证了真实日志清理、换源
 
 ### 传感器映射、历史导入与隔离重放
 
-`map` 按去除首尾空白并忽略大小写的设备编码建立映射。保留人工映射，遇到多个新设备共用同一规范化编码时跳过该编码。
+`seed-catalog` 保留共用编号的不同传感器，重码的后续测点追加 `-L<老设备ID>`。`map` 优先使用主系统传感器的 `legacy_id` 匹配，仅对未绑定老 ID 的目标按规范化编码回退。保留人工映射，跳过多目标共用的编码，并撤销本轮确认指向其他老 ID 的自动映射。修复已有重码时，按顺序运行台账发布和映射。已越过同步水位的读数需另行对账补齐。
 
 `history --limit N` 依次读取 `$history/front` 和 `$history/copy2`。额度为同一请求实际新增的读数和隔离行之和，已提交批次在接管时继续计入。新请求使用各段自己的已提交水位。前置库默认 `kyzhty`，可通过 `Control__LegacyHistoryFrontDatabase` 配置。主档为 `Control__LegacySensorDatabase` 所在库的 `yw_c_sensordata_tbl_copy2`。
 
@@ -73,6 +73,10 @@ Docker MySQL 5.7.44 / PostgreSQL 18.7 夹具验证了真实日志清理、换源
 ### 台账种子与普查发布
 
 `seed-catalog` 从 PostgreSQL 的 `legacy_mirror` 读取九张源表，按基地白名单和外键顺序发布台账。按 `legacy_id` 对账和更新来源负责的列。基地产业、设备坐标、DVR 密码、传感器告警开关等由主系统维护，重跑保留现值。
+
+先部署主系统的 `ControllerSourceBase` 迁移，再发布控制器。跨企业重号时已发布的原编号优先保留，其余编号追加 `-L<老ID>`。控制器的 `source_base_id` 记录原企业，通信节点和指令映射不随展示归属改变。
+
+Worker 设置 `Control__SyncDeviceOnlineState=true` 后，给 `yw_d_controller_tbl` 和 `yw_d_sensor_tbl` 配置周期全量快照即可按老 ID 同步已绑定设备的在线状态。仅指定传感器源库的无隔离行完整快照触发更新。开关、启停、通信地址和台账配置不会随快照改变，新增设备仍需发布台账。
 
 `census` 使用 MySQL 连接中指定的库，未指定时使用 `Control__LegacySensorDatabase`。同一请求从一个 InnoDB 一致性视图冻结十张源表（含单位字典）。接管时沿用原快照和映射版本。九张目标表、发布批次和步骤审计在同一个 PostgreSQL 事务中提交。
 

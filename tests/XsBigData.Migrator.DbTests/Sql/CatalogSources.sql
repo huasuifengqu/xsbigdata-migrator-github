@@ -27,6 +27,7 @@ INSERT INTO legacy_mirror.yw_d_devicemodel_tbl (id, name, category, deviceclass_
     (41,'model-with-deleted-state','1',32,'9');
 
 CREATE TABLE legacy_mirror.yw_d_commnication_tbl (
+    longitude text, latitude text,
     id bigint PRIMARY KEY, code text, name text, model_id bigint, serialnumber text, codeaddress text, interval text,
     company_id bigint, commstate text, usingstate text, orderbit text, memo text, createtime timestamp
 );
@@ -51,14 +52,18 @@ INSERT INTO legacy_mirror.yw_d_sensor_tbl (id, code, name, model_id, commucation
     (73,'S-2','deleted sensor',41,51,21,'9');
 
 CREATE TABLE legacy_mirror.yw_d_controller_tbl (
+    company_id bigint DEFAULT 11,
+    longitude text, latitude text,
     id bigint PRIMARY KEY, code text, name text, model_id bigint, commucation_id bigint, portnum integer,
     traveloperation text, traveltime integer, travecode text, block_id bigint, onoff text, isonline integer,
     usingstate text, orderbit text, memo text, createtime timestamp
 );
-INSERT INTO legacy_mirror.yw_d_controller_tbl (id, code, name, model_id, commucation_id, block_id, onoff, usingstate) VALUES
-    (81,'V-1','controller',41,51,21,'1','1'), (82,'v-1','duplicate controller',41,51,21,'0','1');
+INSERT INTO legacy_mirror.yw_d_controller_tbl (id, code, name, model_id, commucation_id, block_id, onoff, usingstate,company_id) VALUES
+    (81,'V-1','controller',41,51,21,'1','1',11), (82,'v-1','duplicate controller',41,51,21,'0','1',18),
+    (80,'V-1','retired',41,51,21,'0','9',11), (83,'V-3','outside',41,51,21,'0','1',99);
 
 CREATE TABLE legacy_mirror.yw_d_camera_tbl (
+    longitude text, latitude text,
     id bigint PRIMARY KEY, name text, model_id bigint, videorecord_id bigint, passnumber integer,
     videourl text, block_id bigint, devicenumber text, usingstate text, orderbit integer, memo text, createtime timestamp
 );

@@ -40,6 +40,7 @@ public static class ControlServiceCollectionExtensions
                 ?? config.GetConnectionString("LegacyMySql")
                 ?? string.Empty,
             LegacySensorDatabase = config["Control:LegacySensorDatabase"] ?? "kyzhty_new",
+            SyncDeviceOnlineState = config.GetValue("Control:SyncDeviceOnlineState", false),
             LegacySensorTable = config["Control:LegacySensorTable"] ?? "yw_c_sensordata_tbl",
             LegacyHistoryFrontDatabase = config["Control:LegacyHistoryFrontDatabase"] ?? "kyzhty",
             PartitionApiBaseUrl = config["Control:PartitionApiBaseUrl"] ?? string.Empty,

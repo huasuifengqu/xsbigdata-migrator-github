@@ -11,6 +11,38 @@ public sealed class SensorMigrationTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(50);
 
     [Fact]
+    public async Task MapSplitsSharedCodesByLegacyIdAndRepairsOnlyAutomaticLinks()
+    {
+        await using var pg = await PgTestDatabase.CreateAsync();
+        await using var source = await MySqlTestDatabase.CreateAsync();
+        await using var mysql = await source.OpenAsync();
+        await using (var seed = mysql.CreateCommand())
+        {
+            seed.CommandText = """
+                CREATE TABLE yw_d_sensor_tbl (ID bigint PRIMARY KEY, Code varchar(60));
+                INSERT INTO yw_d_sensor_tbl VALUES (395,'A'),(396,'a'),(397,'A'),(398,'A');
+                """;
+            await seed.ExecuteNonQueryAsync();
+        }
+
+        var db = await CliCommandTests.PrepareAsync(pg);
+        await using var conn = await pg.OpenAsync();
+        await ExecuteAsync(conn, """
+            INSERT INTO sensors (id, code, legacy_id) VALUES (1,'A',395),(2,'a-L396',396),(3,'B',397);
+            INSERT INTO legacy_mirror.legacy_device_map (legacy_device_id, sensor_id, source)
+            VALUES (396,1,'auto'),(397,1,'manual'),(398,1,'auto');
+            """);
+        await using var worker = Start(pg, source, "map-split");
+        await SubmitAsync(pg, db, "map", "split");
+        var repeat = Assert.Single((await SubmitAsync(pg, db, "map", "repeat")).Batches);
+        Assert.Equal(0L, repeat.InsertedRows + repeat.UpdatedRows);
+        Assert.Equal("395:1:auto,396:2:auto,397:1:manual", await ScalarAsync<string>(conn, """
+            SELECT string_agg(legacy_device_id || ':' || sensor_id || ':' || source, ',' ORDER BY legacy_device_id)
+            FROM legacy_mirror.legacy_device_map
+            """));
+    }
+
+    [Fact]
     public async Task MapIsIdempotentAndKeepsManualAndAmbiguousMappings()
     {
         await using var pg = await PgTestDatabase.CreateAsync();

@@ -91,7 +91,16 @@ public sealed class MirrorSnapshotExecutor(ControlDatabase database, ControlOpti
         try
         {
             published = await coordinator.ExecuteOnConnectionAsync(pg, batchId, attempt, next, null, digest.Value,
-                (conn, tx, token) => publisher.PublishAsync(conn, tx, attempt, batchId, loaded.Valid, loaded.Bad, digest, token), ct);
+                async (conn, tx, token) =>
+                {
+                    var counts = await publisher.PublishAsync(conn, tx, attempt, batchId, loaded.Valid, loaded.Bad, digest, token);
+                    if (options.SyncDeviceOnlineState && range is null && loaded.Bad == 0
+                        && sourceOptions.Database == options.LegacySensorDatabase)
+                    {
+                        await CatalogSeeder.RefreshOnlineStateAsync(conn, tx, table, token);
+                    }
+                    return counts;
+                }, ct);
         }
         catch (NpgsqlException ex) when (ex.IsTransient)
         {
